@@ -9,7 +9,7 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 D = json.load(open(os.path.join(HERE, "..", "data", "results.json"), encoding="utf-8"))
 
-W, H = 860, 420
+W, H = 860, 450
 PW, PH = 330, 260            # plot area of one panel
 X0S = (90, 500)              # left edge of each panel's plot area
 Y0 = 70                      # top of the plot areas
@@ -56,14 +56,14 @@ A, B = D["hosts"]["A"], D["hosts"]["B"]
 orx = D["oracle_recall_hs20"]
 b360 = D["host_B_kv_borrow_360"]
 pa = [(m["token-only-360"]["recall_hs20"], m["token-only-360"]["tokps_pct"], f'token-only +{m["token-only-360"]["tokps_pct"]:.2f}%',
-       "token-only-360", "end", -8, -10),
+       "token-only-360", "start", 8, 20),
       (m["kv-borrow-360"]["recall_hs20"], m["kv-borrow-360"]["tokps_pct"], f'KV-borrow 360 +{m["kv-borrow-360"]["tokps_pct"]:.2f}%',
-       "kv-borrow-360", "start", 6, 18),
+       "kv-borrow-360", "start", 10, 4),
       (orx, A["oracle_pump_tokps_pct"], f'perfect predictor +{A["oracle_pump_tokps_pct"]:.1f}%', "oracle", "end", -8, -10)]
 pb = [(m["kv-borrow-360"]["recall_hs20"], b360["tokps_pct"], f'KV-borrow 360 +{b360["tokps_pct"]:.2f}%',
-       "kv-borrow-360", "end", -8, 18),
+       "kv-borrow-360", "start", 4, 22),
       (m["kv-borrow-512"]["recall_hs20"], m["kv-borrow-512"]["tokps_pct"], f'KV-borrow 512 +{m["kv-borrow-512"]["tokps_pct"]:.2f}%',
-       "kv-borrow-512", "start", 8, 16),
+       "kv-borrow-512", "start", 10, 0),
       (orx, B["oracle_pump_tokps_pct"], f'perfect predictor +{B["oracle_pump_tokps_pct"]:.1f}%', "oracle", "end", -8, -10)]
 
 s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
@@ -76,10 +76,11 @@ s.append(f'<text x="{(X0S[0] + X0S[1] + PW) / 2:.0f}" y="{Y0 + PH + 42}" font-si
          f'recall@4 of the live hints on HS20-gate (%, against the reference router)</text>')
 s.append(f'<text transform="translate(26,{Y0 + PH / 2:.0f}) rotate(-90)" font-size="12" text-anchor="middle" fill="{INK}">'
          f'more decode tokens/s than demand loading (%)</text>')
-s.append(f'<text x="{X0S[0]}" y="{H - 30}" font-size="11" fill="{MUTED}">Dots: measured (shadows: mean of 3 pairs; '
-         f'perfect predictor: 1 run). Dashed lines: interpolation within one host, not measurements.</text>')
-s.append(f'<text x="{X0S[0]}" y="{H - 14}" font-size="11" fill="{MUTED}">Perfect predictor = replay of the engine\'s own '
-         f'routes, which agree with the reference router at {orx:.2f}% on HS20-gate (its x position).</text>')
+for i, t in enumerate(("Dots: measured (shadows: mean of 3 pairs; perfect predictor: 1 run, against demand repeat 1).",
+                       "Dashed lines: interpolation within one host, not measurements.",
+                       f"Perfect predictor = replay of the engine's own routes; they agree with the reference router at {orx:.2f}%",
+                       "on HS20-gate, hence its x position.")):
+    s.append(f'<text x="{X0S[0]}" y="{H - 62 + 15 * i}" font-size="11" fill="{MUTED}">{t}</text>')
 s.append("</svg>")
 open(os.path.join(HERE, "curve.svg"), "w", encoding="utf-8", newline="\n").write("\n".join(s) + "\n")
 print("wrote docs/curve.svg")

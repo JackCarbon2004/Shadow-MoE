@@ -26,7 +26,8 @@ RTX 4090 at a time.**
 
 ## Try it, and tell us how it runs
 
-On Linux with a 24 GB NVIDIA GPU, at least 80 GB of RAM, the CUDA toolkit, git, cmake and python3:
+On Linux with a 24 GB NVIDIA GPU, at least 80 GB of RAM, the CUDA toolkit, a C++17 toolchain (`build-essential`),
+git, cmake, python3 and python3-pip:
 
 ```bash
 pip install numpy pyyaml huggingface_hub    # in a virtualenv if your distro's Python refuses
@@ -36,14 +37,14 @@ git clone https://github.com/JackCarbon2004/Shadow-MoE && cd Shadow-MoE
 
 - **The first run does the setup:**
   - builds our llama.cpp fork (upstream `2392423` + 16 patches) with CUDA, about 10 minutes;
-  - downloads gpt-oss-120b's MXFP4 GGUF (about 65 GB) from ggml-org;
+  - downloads gpt-oss-120b's MXFP4 GGUF (63.4 GB) from ggml-org;
   - downloads the shadow (2.6 GB) from [Carbon04/Shadow-MoE](https://huggingface.co/Carbon04/Shadow-MoE), then
     checks its sha256.
 - **Defaults:** the KV-borrow shadow (width 360) and 20% of expert weights on the GPU.
-- **Benchmark text:** by default, 16 windows of 1,024 tokens from the start of *Pride and Prejudice* (public domain,
-  bundled in `bench/text/`), tokenized on your box with gpt-oss-120b's own vocabulary.
+- **Benchmark text:** by default, 16 windows of 1,024 tokens from the start of Jane Austen, *Pride and Prejudice*
+  (1813), public domain, bundled in `bench/text/` and tokenized on your box with gpt-oss-120b's own vocabulary.
   - Our results below were measured on 16 held-out windows of other text, so expect a different figure.
-  - `WINDOWS=hs20 ./bench.sh` runs on our windows instead, if they are in the weights repo.
+  - `WINDOWS=hs20 ./bench.sh` runs on our windows instead.
 - **Share your result:** open a
   [Benchmark result issue](https://github.com/JackCarbon2004/Shadow-MoE/issues/new?template=benchmark-result.yml)
   with your card, PCIe generation, system RAM, and the line `./bench.sh` printed.
@@ -53,36 +54,43 @@ git clone https://github.com/JackCarbon2004/Shadow-MoE && cd Shadow-MoE
   - It handles a single prompt, not a chat, with at most 1,024 tokens of prompt plus output.
   - It is verified on a fresh-clone 4090: the shadow starts, and the text is byte-identical with it off and on.
   - It isn't timed for our numbers; `./bench.sh` is.
-  - It ends with one line on stderr: `Shadow-MoE: shadow on (kv-borrow-360.f16.gguf), pump on` or `shadow off`.
-    The full log goes to `work/run_<time>.log`.
+  - It ends with one line on stderr, for example
+    `Shadow-MoE: shadow on (kv-borrow-360.f16.gguf), pump on; decode 20.13 ms/token; full log: work/run_<time>.log`
+    or `Shadow-MoE: shadow off (demand loading); decode … ms/token; full log: …`.
   - `SHADOW=off TEMP=0` gives the demand-loading run to compare, and the text should be identical.
 
 ## Results
 
 Decode tokens/s relative to demand loading, on the same box at 20% of expert weights in VRAM:
 - Each figure is demand's ms/token over the shadow's ms/token, minus 1, per pair, averaged over 3 pairs.
+  The means are computed from the unrounded pair values.
 - The raw measure is decode time per token, from teacher-forced decoding of 16 held-out text windows (prompt 512 +
   128 new tokens each).
 
 | Model | Recall@4, HS20-gate | Decode tokens/s vs demand (per pair) | Card | % resident | Host | Repro |
 |---|---:|---|---|---:|---|---|
-| Token-only shadow, width 360 (1.29B params) | 61.68 | **+8.08%** (+8.26, +7.99, +8.01); 19.968 against 21.583 ms/token | RTX 4090 24 GB, PCIe gen 4 | 20% | A (E2) | `bench/repro_e2.sh` |
+| Token-only shadow, width 360 (1.29B params) | 61.68 | **+8.08%** (+8.26, +7.99, +8.01); 19.968 against 21.583 ms/token | RTX 4090 24 GB, PCIe gen 4 | 20% | A (E2) | `bench/build.sh && bench/fetch.sh repro && bench/repro_e2.sh` |
 | KV-borrow shadow, width 360 (1,304.2M params, 1.117% of the target) | 68.78 | **+9.53%** (+9.72, +9.40, +9.47); 19.705 against 21.583 ms/token | RTX 4090 24 GB, PCIe gen 4 | 20% | A (E2) | `WINDOWS=hs20 ./bench.sh` |
 | KV-borrow shadow, width 512 (2,583.3M params, 2.212% of the target) | 70.99 | **+9.12%** (+8.98, +9.43, +8.94); 22.006 against 24.013 ms/token | RTX 4090 24 GB, PCIe gen 4 | 20% | **B (E3)** | `SHADOW=512 WITH_512=1 WINDOWS=hs20 ./bench.sh` |
 
 **Fresh-clone check** (2026-12-07):
-- **Setup:** this README followed verbatim on a third rented RTX 4090 (host C), same settings, 3 pairs each, logits
-  identical to demand loading.
-- **Results for the KV-borrow 360:** **+7.00%** on our held-out FineWeb-Edu windows (`WINDOWS=hs20`, the windows
-  behind E2's +9.53%), and **+8.30%** on the bundled book windows (the default).
+- **Setup:** this README followed verbatim on a third rented RTX 4090 (host C: AMD EPYC 7702, 54 threads of CPU
+  quota, 504 GiB RAM), same settings, 3 pairs each, logits identical to demand loading.
+- **Results for the KV-borrow 360:**
+  - **+7.00%** on our held-out FineWeb-Edu windows (`WINDOWS=hs20`, the windows behind E2's +9.53%): 22.472 against
+    24.048 ms/token, pairs +7.06, +4.72, +9.23;
+  - **+8.30%** on the bundled book windows (the default): 20.125 against 21.794 ms/token, pairs +9.92, +6.59, +8.39.
+  - Host C's pairs spread much more than A's or B's (under 0.5 point there).
+  - The book figure was measured with the book file as it was before the attribution header was removed from
+    it; the windows have since shifted by a few tokens.
 - **The honest range:** about **7–9.5%** for the KV-borrow 360 across three hosts, 8.5–9.5% on the two hosts above.
   Host-to-host spread is as large as the differences between the models.
 
-- **What prediction could be worth here:** a perfect predictor, which replays the engine's own routes (1 run), gets
-  **+25.2%** on host A and **+21.9%** on host B.
+- **What prediction could be worth here:** a perfect predictor, which replays the engine's own routes, gets
+  **+25.2%** on host A and **+21.9%** on host B (1 run each, against demand repeat 1, not the 3-pair mean).
 - **The KV-borrow shadow's edge over the token-only shadow is AMBIGUOUS.**
   - It was 1.3% faster (+1.35, +1.31, +1.35 per pair), under the 2% bar we set before the run.
-  - It predicts better (+7.11 recall points), but that bought little speed.
+  - It predicts better (+7.10 recall points, 68.78 against 61.68), but that bought little speed.
 - **Width 512 against width 360 is AMBIGUOUS too.**
   - The 512 row comes from a different and slower host.
   - There, the width-360 KV-borrow shadow got +8.46% (+8.33, +8.73, +8.33), and the 512 was 0.60% faster in 3 of 3
@@ -92,12 +100,13 @@ Decode tokens/s relative to demand loading, on the same box at 20% of expert wei
 - **The transport matters as much as the predictor.**
   - All the numbers above use a demand-first prefetch "pump": hints for the whole token, at most 3 copies in
     flight, demand misses first.
-  - On a simpler transport (look ahead 3 layers, 1 copy in flight), the same KV-borrow hints gave only 1.3%.
+  - On a simpler transport (look ahead 3 layers, 1 copy in flight), the same KV-borrow hints gave only about +1.3%
+    decode tokens/s (host A, hs20 windows, 3 pairs).
 - **Hosts:**
   - A: AMD EPYC 7452, 10 threads of CPU quota.
   - B: AMD EPYC 7282, 13 threads.
-  - Both: an RTX 4090 on PCIe gen 4 x16, driver 595.112.07.
-  - C: a rented secure-cloud RTX 4090 used only for the fresh-clone check.
+  - C: AMD EPYC 7702, 54 threads of CPU quota (the fresh-clone check only).
+  - All three: an RTX 4090 on PCIe gen 4 x16, driver 595.112.07, on large EPYC servers (440–504 GiB of RAM).
 - **Recall** is on HS20-gate: 16 held-out windows, positions 511–638, all 36 layers. It is recall@4 of the live hints
   against the Hugging Face reference router's top-4.
 
@@ -119,7 +128,8 @@ In the curve, dots are measurements and dashed lines are interpolations within o
   | `hs20-pairs-windows.i32` (benchmark windows) | 65,536 | `4744782a9db5a78bcbce001fbce6b3df89fe4109753f780d5910d39bf40fcfbe` |
   | `hs20-gate-windows.i32` (recall-set windows) | 65,536 | `fa3ab3e33b023737189a8b7481221641042ba4242fe9175f25595d640b65163d` |
 
-  - The repo's `SHA256SUMS` lists the same hashes, and `bench/fetch.sh` checks them.
+  - The repo's [`SHA256SUMS`](https://huggingface.co/Carbon04/Shadow-MoE/blob/main/SHA256SUMS) lists the same hashes,
+    and `bench/fetch.sh` checks them.
   - **No gpt-oss-120b weights are in these files.** The shadows were trained from random initialization on
     gpt-oss-120b's routing decisions. The KV-borrow layers read the target's KV cache at run time but store none of it.
   - The PyTorch training checkpoints are not released.
@@ -133,7 +143,8 @@ Yes, by construction, and we check it:
 - **Logits match.** Every timed run in E2 and E3 produced per-step logits hashes identical to demand loading's, in
   every window. The benchmark scripts repeat this check.
 - **The routes match the reference.** The engine's routes, which are exactly what runs, agree with the Hugging Face
-  reference implementation's routes at **91.4%** of expert picks (73.0% exact top-4 sets; 85.6% at layers 28–35).
+  reference implementation's routes at **91.4%** of expert picks on HS20-gate (73,728 lookups; 73.0% exact top-4
+  sets; 85.6% at layers 28–35).
   The shadows' recall above is scored against the reference routes, so their recall of what the engine actually
   routes is somewhat lower in the deep layers.
 
@@ -150,12 +161,14 @@ Requirements, from the measured runs:
 
 
 What the scripts download and set: everything comes from public artifacts.
-- **Engine:** [our llama.cpp fork](https://github.com/JackCarbon2004/llama.cpp) at tag `shadow-moe-drop1`.
+- **Engine:** [our llama.cpp fork](https://github.com/JackCarbon2004/llama.cpp/tree/shadow-moe-drop1) at tag
+  `shadow-moe-drop1`.
   - That is upstream [`2392423`](https://github.com/ggml-org/llama.cpp/commit/239242322dc24e8c15a458b1beae5064e3358cf8)
     plus the 16 patches in [patches/](patches/), applied in [series](patches/series) order. The fork's
     `UPSTREAM.md` lists them.
   - `FROM_PATCHES=1 bench/build.sh` builds the same tree from upstream and the patch files instead.
-  - By hand: `cmake -B build -DGGML_CUDA=ON && cmake --build build -j --target llama-completion llama-shadow-tf`.
+  - By hand: `cmake -B build -DGGML_CUDA=ON && cmake --build build -j --target llama-completion llama-shadow-tf
+    llama-tokenize`.
 - **Target:** `gpt-oss-120b-MXFP4.gguf` from [ggml-org/gpt-oss-120b-GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF),
   with 58,244 MiB of expert tensors. The scripts warn if yours differs.
 - **Shadows, calibration file, windows:** from our weights repo [Carbon04/Shadow-MoE](https://huggingface.co/Carbon04/Shadow-MoE), sha256-checked.
@@ -209,8 +222,8 @@ What works today, and what doesn't:
 
 ## Caveats
 
-- **One card, one seed, batch 1.** One RTX 4090, one training seed per shadow, decoding a single sequence. Contexts
-  are at most 640 tokens.
+- **One card, one seed, batch 1.** One RTX 4090, one training seed per shadow, decoding a single sequence.
+  Measured at 640 tokens of context (512 prompt + 128 decode); the shadow supports up to 1,024 positions.
 - **The baseline is on-demand expert loading, not "llama.cpp".**
   - It is the same patched build with hints off. llama.cpp's own GPU expert cache (`--moe-cache-mib`) holds 20% of
     the expert weights and loads each miss on demand.
@@ -220,12 +233,18 @@ What works today, and what doesn't:
   - We have not timed the demand arm against an unpatched build.
 - **No quantization beyond gpt-oss-120b's own released MXFP4 weights, and no speculative decoding.** The shadows run
   in F16.
+- **Not an equal-VRAM comparison yet.**
+  - The KV-borrow 360 keeps 2.6 GB of F16 weights on the GPU (2,488 MiB). Demand loading could spend that on about
+    4% more cached experts (20% of the experts is 11,648 MiB).
+  - Every speedup above compares both at 20% of the experts.
+  - The pair with demand given the shadow's VRAM is being measured (`bench/equal_vram.sh`). Until then, the gain at
+    equal VRAM is unknown and will be smaller.
 - **3 pairs per comparison.** The perfect-predictor arm is a single run.
-- **Two hosts, not comparable.** Raw percentages from host A and host B should not be compared with each other; the
-  same shadow moved about 1 point between them.
+- **Three hosts, not comparable.** Raw percentages from different hosts should not be compared with each other; the
+  same shadow moved 1–2.5 points between them.
 - **The shadow's own cost is small but not measured where the gain is.**
-  - Running the KV-borrow 360 shadow with its hints dropped cost +1.11% per token (2 pairs, on the simpler
-    transport).
+  - Running the KV-borrow 360 shadow with its hints dropped added 1.11% to decode time per token (host A, hs20
+    windows, 2 pairs, on the simpler transport).
   - Through the pump it is unmeasured.
 - **Teacher-forced timing.** The harness runs real decode steps on fixed held-out text: each step is fed the text's
   next token, not the sampled one.
@@ -262,20 +281,38 @@ Predicting experts ahead of time is not new:
 - It is measured live inside llama.cpp on gpt-oss-120b, with the target's router left authoritative and the logits
   checked bit-identical.
 
+## FAQ
+
+**Does the 1,024-token limit matter for a reasoning model like gpt-oss?**
+- Yes. The shadows have absolute position embeddings for 1,024 positions.
+- Past that, prompt plus output, the hints stop and decoding continues as plain demand loading. A long reasoning
+  trace will spend most of its tokens without the shadow.
+- Long contexts are next.
+
+**Why F16 shadows?** That is what we measured. Quantized shadows (Q8_0 and below) would save VRAM and some shadow
+time, but they aren't measured yet.
+
+**Will it help on my desktop?** We don't know yet, which is why we want your numbers.
+- All three hosts were large EPYC servers with hundreds of GiB of RAM and many memory channels.
+- A consumer dual-channel desktop moves experts from RAM at a different speed, and that is untested.
+
+**Is it worth the shadow's VRAM?** That is not measured yet; see "Not an equal-VRAM comparison yet" in the caveats.
+
 ## License and attribution
 
 - **Code:** MIT. That covers the scripts, the benchmark, the llama.cpp patches and the page in `docs/`. See
   [LICENSE](LICENSE).
-- **Weights and data:** Apache 2.0, on [Carbon04/Shadow-MoE](https://huggingface.co/Carbon04/Shadow-MoE). That covers
-  the shadow GGUFs, the calibration file and the window files.
-- **gpt-oss-120b** is used under its own Apache 2.0 licence and OpenAI's gpt-oss usage policy. Running it through this
+- **Weights:** Apache 2.0, on [Carbon04/Shadow-MoE](https://huggingface.co/Carbon04/Shadow-MoE). That covers the
+  shadow GGUFs and the calibration file only. The window files have their own terms (below).
+- **gpt-oss-120b** is used under its own Apache 2.0 license and OpenAI's
+  [gpt-oss usage policy](https://huggingface.co/openai/gpt-oss-120b/blob/main/USAGE_POLICY). Running it through this
   tool doesn't change those terms.
 - **llama.cpp** is MIT.
-- **Benchmark windows** (`hs20-*-windows.i32`): token IDs from FineWeb-Edu
+- **Benchmark windows** (`hs20-*-windows.i32`), not Apache 2.0: token IDs from FineWeb-Edu
   ([HuggingFaceFW/fineweb-edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)), released under ODC-By 1.0.
   Their use is also subject to Common Crawl's terms of use.
 - **Bundled book text** (`bench/text/pride-and-prejudice.txt`): Jane Austen, *Pride and Prejudice* (1813), public
-  domain, from Project Gutenberg eBook #1342.
+  domain.
 
 ## Files
 
@@ -286,7 +323,7 @@ Predicting experts ahead of time is not new:
   it comes from.
 - `patches/`: the llama.cpp patch set and its `series` order.
 - `bench.sh`: the benchmark; `run.sh`: one generation with the shadow on.
-- `bench/`: `common.sh`, `build.sh`, `fetch.sh`, `repro_e2.sh`, `shadow_bench.sh`.
+- `bench/`: `common.sh`, `build.sh`, `fetch.sh`, `repro_e2.sh`, `shadow_bench.sh`, `equal_vram.sh`.
 - `.github/ISSUE_TEMPLATE/benchmark-result.yml`: the form for sharing `./bench.sh` results.
 - `bench/text/`: the bundled public-domain benchmark text.
 - `LICENSE`: MIT, for the code.

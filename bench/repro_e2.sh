@@ -2,7 +2,7 @@
 # Reproduce the E2 ladder on one box: demand -> token-only shadow -> KV-borrow shadow -> perfect predictor, all
 # through the demand-first pump at 20% resident, PAIRS repeats (default 3), every arm paired with that repeat's demand.
 #   bench/build.sh && bench/fetch.sh repro && bench/repro_e2.sh
-# About 10 runs of ~3 min each on an RTX 4090 (E2 measured 172 s per run), after the build and the 65 GB download.
+# About 10 runs of ~3 min each on an RTX 4090 (E2 measured 172 s per run), after the build and the 63.4 GB download.
 #
 # Run order inside a repeat: demand, KV-borrow 360, token-only 360, then (repeat 1 only) the perfect predictor.
 # E2 also ran other arms in between (today's transport, the cost arm); this script runs only the ladder.

@@ -65,15 +65,15 @@
     <tr><th>Model</th><th class="num">Recall@4, HS20-gate</th><th>Decode tokens/s vs demand</th>
         <th>Card</th><th class="num">% resident</th><th>Host</th><th>Repro</th></tr>
     <tr><td>Token-only shadow, width 360 (1.29B)</td><td class="num">61.68</td>
-        <td><b>+8.08%</b> (19.968 against 21.583 ms/token; perfect predictor +25.2%)</td>
-        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>bench/repro_e2.sh</code></td></tr>
+        <td><b>+8.08%</b> (19.968 against 21.583 ms/token; perfect predictor +25.2%, 1 run)</td>
+        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>bench/build.sh &amp;&amp; bench/fetch.sh repro &amp;&amp; bench/repro_e2.sh</code></td></tr>
     <tr><td>KV-borrow shadow, width 360 (1.30B, 1.117% of the target)</td><td class="num">68.78</td>
-        <td><b>+9.53%</b> (19.705 against 21.583 ms/token; perfect predictor +25.2%)</td>
-        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>bench/repro_e2.sh</code></td></tr>
+        <td><b>+9.53%</b> (19.705 against 21.583 ms/token; perfect predictor +25.2%, 1 run)</td>
+        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>WINDOWS=hs20 ./bench.sh</code></td></tr>
     <tr><td>KV-borrow shadow, width 512 (2.58B, 2.212% of the target)</td><td class="num">70.99</td>
-        <td><b>+9.12%</b> (22.006 against 24.013 ms/token; perfect predictor +21.9%)</td>
+        <td><b>+9.12%</b> (22.006 against 24.013 ms/token; perfect predictor +21.9%, 1 run)</td>
         <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td><b>B (E3)</b></td>
-        <td><code>SHADOW=512 WITH_512=1 ./bench.sh</code></td></tr>
+        <td><code>SHADOW=512 WITH_512=1 WINDOWS=hs20 ./bench.sh</code></td></tr>
   </table></div>
   <p class="note">The width-512 row was measured on a different host. There, the width-360 KV-borrow shadow measured
     +8.46%, and the 512 was 0.60% faster in 3 of 3 pairs, under a 1% bar: AMBIGUOUS.</p>

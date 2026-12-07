@@ -37,20 +37,22 @@ mean_ms() {   # arm -> mean ms/token over the pairs
 d_ms=$(mean_ms demand)
 k_ms=$(mean_ms kvb)
 peak=$(cat "$OUT"/kvb_r*.vram | awk 'BEGIN{m=0} {if ($1+0 > m) m = $1+0} END{print m}')
+dpeak=$(cat "$OUT"/demand_r*.vram | awk 'BEGIN{m=0} {if ($1+0 > m) m = $1+0} END{print m}')
 
-gpu=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits | head -1)
+gpu=$(smi --query-gpu=name,memory.total --format=csv,noheader,nounits | head -1)
 card=${gpu%%,*}; vram=$(echo "${gpu##*,}" | tr -d ' ')
-pcie=$(nvidia-smi --query-gpu=pcie.link.gen.max,pcie.link.width.max --format=csv,noheader | head -1 | tr -d ' ' \
+pcie=$(smi --query-gpu=pcie.link.gen.max,pcie.link.width.max --format=csv,noheader | head -1 | tr -d ' ' \
        | awk -F, '{print "gen" $1 " x" $2}')
 ram=$(awk '/MemTotal/ {printf "%.0f", $2 / 1048576}' /proc/meminfo)
 cpu=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')
 
 line="Shadow-MoE bench | $card | PCIe $pcie | VRAM ${vram} MiB | RAM ${ram} GiB | CPU $cpu, $THREADS threads"
 line="$line | ${RESIDENT}% resident | windows $WINDOWS | demand $d_ms ms/tok | KV-borrow $SHADOW $k_ms ms/tok"
-line="$line | decode tok/s ${mean}% vs demand (pairs: $pairs) | peak VRAM ${peak} MiB"
+line="$line | decode tok/s ${mean}% vs demand (pairs: $pairs) | peak VRAM ${peak} MiB (demand ${dpeak} MiB)"
 line="$line | logits $([ $bad = 0 ] && echo identical || echo DIFFERENT) | llama.cpp ${LLAMA_SHA:0:7}+patches"
 echo
 echo "$line" | tee "$OUT/line.txt"
 echo
-echo "Measured on one 4090 (ours: +9.53% tokens/s at 20% resident on WINDOWS=hs20, 3 pairs). Tell us yours: open a 'Benchmark result'"
+echo "Ours, on RTX 4090s at 20% resident, 3 pairs: about +7 to +9.5% decode tokens/s across three hosts (hs20 windows),"
+echo "and +8.30% on the book windows on a fresh-clone host. Tell us yours: open a 'Benchmark result'"
 echo "issue on GitHub and paste the line above."

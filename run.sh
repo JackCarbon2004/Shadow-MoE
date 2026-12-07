@@ -43,17 +43,17 @@ env ${ENVS[@]+"${ENVS[@]}"} "$BIN/llama-completion" -m "$TARGET" -p "$PROMPT" -n
     -c 1024 -b 512 -ub 512 -ngl 99 --cpu-moe --moe-cache-mib "$MIB" --moe-cache-cpu-share 0 --load-mode none \
     --no-context-shift -t "$THREADS" -v ${SAMPLING[@]+"${SAMPLING[@]}"} 2> "$RUNLOG" || rc=$?
 echo >&2
-ev=$(grep -a "eval time" "$RUNLOG" | grep -v "prompt eval" | tail -1 | sed -n 's/.*( *\([0-9.]*\) ms per token.*/\1/p')
+ev=$( { grep -a "eval time" "$RUNLOG" | grep -v "prompt eval" | tail -1 | sed -n 's/.*( *\([0-9.]*\) ms per token.*/\1/p'; } 2> /dev/null || true )
 if [ -z "$SG" ]; then
   echo "Shadow-MoE: shadow off (demand loading)${ev:+; decode $ev ms/token}; full log: $RUNLOG" >&2
-elif grep -aq "llama_shadow: enabled from" "$RUNLOG"; then
-  pump=off; grep -aq "pump: on" "$RUNLOG" && pump=on
+elif grep -aq "llama_shadow: enabled from" "$RUNLOG" 2> /dev/null; then
+  if grep -aq "pump: on" "$RUNLOG"; then pump=on; else pump=off; fi
   echo "Shadow-MoE: shadow on ($(basename "$SG")), pump $pump${ev:+; decode $ev ms/token}; full log: $RUNLOG" >&2
   grep -a "llama_shadow: disabled live hints" "$RUNLOG" >&2 || true
 else
   echo "Shadow-MoE: WARNING: the shadow was requested but did not start; see $RUNLOG" >&2
   grep -a "llama_shadow:" "$RUNLOG" | tail -5 >&2 || true
-  [ "$rc" != 0 ] || rc=3
 fi
 [ "$rc" = 0 ] || echo "Shadow-MoE: llama-completion exited with $rc; see $RUNLOG" >&2
+if [ -n "$SG" ] && [ "$rc" = 0 ] && ! grep -aq "llama_shadow: enabled from" "$RUNLOG" 2> /dev/null; then exit 3; fi
 exit "$rc"

@@ -31,7 +31,7 @@ else
   log "$LC exists: building it as is (delete it to start over)"
 fi
 
-ARCH=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '.')
+ARCH=$(smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '.')
 CUDA_ARGS=()   # nvcc is often installed but not on PATH (/usr/local/cuda/bin)
 if ! command -v nvcc > /dev/null && [ -x /usr/local/cuda/bin/nvcc ]; then
   CUDA_ARGS=(-DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc)

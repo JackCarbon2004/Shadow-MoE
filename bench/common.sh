@@ -8,7 +8,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-WORK=${WORK:-$ROOT/work}                       # needs ~80 GB free: target 65 GB, shadows 5.2 GB, build
+WORK=${WORK:-$ROOT/work}                       # needs ~80 GB free: target 63.4 GB, shadows 2.6-7.8 GB, build ~3 GB
 LLAMA_SHA=239242322dc24e8c15a458b1beae5064e3358cf8
 LC=$WORK/llama.cpp
 BIN=$LC/build/bin
@@ -38,6 +38,10 @@ case "$WINDOWS" in
   *) echo "WINDOWS must be book or hs20" >&2; exit 1 ;;
 esac
 
+# the GPU llama.cpp will use: the first CUDA_VISIBLE_DEVICES entry (index or UUID), else 0; every nvidia-smi query asks it
+GPU_IDX=${CUDA_VISIBLE_DEVICES:-0}; GPU_IDX=${GPU_IDX%%,*}; [ -n "$GPU_IDX" ] || GPU_IDX=0
+smi() { nvidia-smi -i "$GPU_IDX" "$@"; }
+
 PUMP_ENV="LLAMA_MOE_CACHE_PUMP=1 LLAMA_MOE_CACHE_LEAD=36 LLAMA_MOE_CACHE_PREFETCH_INFLIGHT=3 LLAMA_SHADOW_CHUNKS=6"
 
 log() { echo "$(date '+%H:%M:%S') $*" >&2; }
@@ -56,11 +60,11 @@ target_gguf() {
   ls "$TARGET_DIR"/gpt-oss-120b-MXFP4*.gguf 2>/dev/null | head -1
 }
 
-cache_mib() {   # RESIDENT % of the target's expert bytes, in MiB (the measured runs' rule)
-  PYTHONPATH="$LC/gguf-py" python3 - "$1" "$RESIDENT" <<'PY'
+cache_mib() {   # target, [percent]: the target's expert MiB and that % of it (RESIDENT by default; may be fractional)
+  PYTHONPATH="$LC/gguf-py" python3 - "$1" "${2:-$RESIDENT}" <<'PY'
 import sys, gguf
 total = sum(int(t.n_bytes) for t in gguf.GGUFReader(sys.argv[1]).tensors if "_exps" in t.name) // 2**20
-print(total, total * int(sys.argv[2]) // 100)
+print(total, int(total * float(sys.argv[2]) / 100))
 PY
 }
 EXPERT_MIB_MEASURED=58244   # the expert bytes of the target file both measured runs used (gpt-oss-120b-MXFP4.gguf)
@@ -68,7 +72,7 @@ EXPERT_MIB_MEASURED=58244   # the expert bytes of the target file both measured 
 numa_prefix() {   # pin to the GPU's NUMA node; fall back to CPU binding only, then to none (some containers refuse)
   [ "$NUMA" = 1 ] && command -v numactl > /dev/null || { echo ""; return; }
   local bus node
-  bus=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader | head -1 | tr 'A-F' 'a-f' | sed 's/^0000//')
+  bus=$(smi --query-gpu=pci.bus_id --format=csv,noheader | head -1 | tr 'A-F' 'a-f' | sed 's/^0000//')
   node=$(cat "/sys/bus/pci/devices/$bus/numa_node" 2>/dev/null || echo -1)
   [ "${node:--1}" -ge 0 ] 2>/dev/null || node=0
   if numactl --cpunodebind="$node" --preferred="$node" true 2> /dev/null; then
@@ -88,7 +92,7 @@ run_arm() {
   local -a clk=()
   [ "$CLOCK" = 1 ] && clk=(LLAMA_MOE_CACHE_CLOCK=2 "LLAMA_MOE_CACHE_CLOCK_DUMP=$out/$name.clock.csv"
                           LLAMA_MOE_CACHE_CLOCK_MARKS=1048576)
-  ( while true; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2> /dev/null || break; sleep 0.5; done ) \
+  ( while true; do smi --query-gpu=memory.used --format=csv,noheader,nounits 2> /dev/null | head -1 || break; sleep 0.5; done ) \
       > "$v" &
   mon=$!
   log "run $name"
@@ -109,7 +113,8 @@ run_arm() {
     grep -q "llama_shadow: KV-borrow linked" "$e" || die "$name: the KV borrow did not link"
     grep -qE "llama_shadow: KV-borrow: snapshots = [1-9]" "$e" || die "$name: the KV borrow took no snapshots"
   fi
-  case "$name" in *pump*) grep -q "llama_moe_cache: pump: on" "$e" || die "$name: the pump was off" ;; esac
+  # any arm given the pump env must really have run with the pump (a silently-off pump would poison the number)
+  case " $* " in *" LLAMA_MOE_CACHE_PUMP=1 "*) grep -q "llama_moe_cache: pump: on" "$e" || die "$name: the pump was off" ;; esac
 }
 
 # ms_per_token JSON  -> mean decode ms/token of the run

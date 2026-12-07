@@ -134,6 +134,26 @@
     "_note": "host C, a rented RTX 4090, README followed verbatim (2026-12-07); KV-borrow 360, 20% resident, 3 pairs each, logits identical",
     "hs20_tokps_pct": 7.0,
     "book_tokps_pct": 8.3,
-    "run_sh": "shadow enabled; text byte-identical with SHADOW=off at TEMP=0"
+    "run_sh": "shadow enabled; text byte-identical with SHADOW=off at TEMP=0",
+    "cpu": "AMD EPYC 7702, 54 threads of CPU quota, 504 GiB RAM",
+    "hs20_ms": [
+      22.472,
+      24.048
+    ],
+    "hs20_per_pair": [
+      7.06,
+      4.72,
+      9.23
+    ],
+    "book_ms": [
+      20.125,
+      21.794
+    ],
+    "book_per_pair": [
+      9.92,
+      6.59,
+      8.39
+    ],
+    "book_note": "measured before the attribution header was removed from the book text"
   }
 }
