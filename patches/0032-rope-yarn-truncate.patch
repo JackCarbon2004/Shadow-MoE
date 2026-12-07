@@ -1,0 +1,155 @@
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 6f270ef..79b5516 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -425,6 +425,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR,   "%s.rope.scaling.yarn_ext_factor"         },
+     { LLM_KV_ROPE_SCALING_YARN_ATTN_FACTOR,  "%s.rope.scaling.yarn_attn_factor"        },
+     { LLM_KV_ROPE_SCALING_YARN_BETA_FAST,    "%s.rope.scaling.yarn_beta_fast"          },
++    { LLM_KV_ROPE_SCALING_YARN_TRUNCATE,     "%s.rope.scaling.yarn_truncate"           },
+     { LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,    "%s.rope.scaling.yarn_beta_slow"          },
+ 
+     { LLM_KV_SPLIT_NO,            "split.no"            },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index b06756e..aa0149d 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -429,6 +429,7 @@ enum llm_kv {
+     LLM_KV_ROPE_SCALING_YARN_EXT_FACTOR,
+     LLM_KV_ROPE_SCALING_YARN_ATTN_FACTOR,
+     LLM_KV_ROPE_SCALING_YARN_BETA_FAST,
++    LLM_KV_ROPE_SCALING_YARN_TRUNCATE,
+     LLM_KV_ROPE_SCALING_YARN_BETA_SLOW,
+ 
+     LLM_KV_SPLIT_NO,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 20070ae..2a0ba9d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1807,14 +1807,16 @@ static ggml_tensor * build_rope_impl(ggml_context * ctx, ggml_tensor * cur, ggml
+         int sections[GGML_MROPE_SECTIONS];
+         std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
+ 
+-        return ggml_rope_multi(ctx, cur, pos, rp.factors,
++        ggml_tensor * res = ggml_rope_multi(ctx, cur, pos, rp.factors,
+                 rp.n_rot, sections, rp.type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+                 rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
++        return rp.truncate ? res : ggml_rope_set_truncate(res, false);
+     }
+ 
+-    return ggml_rope_ext(ctx, cur, pos, rp.factors,
++    ggml_tensor * res = ggml_rope_ext(ctx, cur, pos, rp.factors,
+             rp.n_rot, rp.type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+             rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
++    return rp.truncate ? res : ggml_rope_set_truncate(res, false);
+ }
+ 
+ ggml_tensor * llm_graph_context::build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const {
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index 642f901..0b1a1b7 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -179,6 +179,10 @@ struct llama_hparams {
+     float    yarn_attn_factor =  1.0f;
+     float    yarn_beta_fast   = 32.0f;
+     float    yarn_beta_slow   =  1.0f;
++    // YaRN's correction range rounded outwards to whole dims (ggml's default) or not. The GGUF may say
++    // (rope.scaling.yarn_truncate; gpt-oss: false), but it is only followed on request: LLAMA_ROPE_YARN_TRUNCATE in
++    // llama-model.cpp. true keeps every earlier run's numerics
++    bool     yarn_truncate    = true;
+ 
+     std::array<int, 4> rope_sections;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index ecb4569..5a4ddc5 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2147,9 +2147,10 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
+                 ggml_row_size(k->type, n_embd_k_gqa),
+                 ggml_row_size(k->type, rp.n_offs));
+ 
+-        return ggml_rope_ext_inplace(ctx, k_rope,
++        ggml_tensor * res = ggml_rope_ext_inplace(ctx, k_rope,
+                 shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+                 rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
++        return rp.truncate ? res : ggml_rope_set_truncate(res, false);
+     }
+ 
+     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
+@@ -2168,6 +2169,9 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
+     tmp = ggml_rope_ext(ctx, tmp,
+             shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
+             rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
++    if (!rp.truncate) {
++        tmp = ggml_rope_set_truncate(tmp, false);
++    }
+     if (rp.n_offs > 0) {
+         tmp = ggml_rope_set_offset(tmp, rp.n_offs);
+     }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index b308126..247067f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1632,6 +1632,28 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+ 
+     hparams.n_ctx_orig_yarn = hparams.n_ctx_train;
+     ml.get_key(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN, hparams.n_ctx_orig_yarn, false);
++    {
++        // YaRN's correction range. This tree always rounded it outwards (ggml's default), whatever the GGUF says; gpt-oss's
++        // HF config and its GGUF say truncate = false, and the reference implementation (and every route recorded from
++        // it) follows that. LLAMA_ROPE_YARN_TRUNCATE=gguf follows the file (as before if it has no such key), =0 / =1
++        // force a convention; unset keeps the earlier numerics bit for bit. It changes the model's own attention.
++        bool in_file = true;
++        const bool has_key = ml.get_key(LLM_KV_ROPE_SCALING_YARN_TRUNCATE, in_file, false);
++        const char * env = getenv("LLAMA_ROPE_YARN_TRUNCATE");
++        const std::string want = env ? env : "";
++        if (want == "gguf") {
++            hparams.yarn_truncate = has_key ? in_file : true;
++        } else if (want == "0" || want == "1") {
++            hparams.yarn_truncate = want == "1";
++        }
++        if (has_key && in_file != hparams.yarn_truncate) {
++            LLAMA_LOG_WARN("%s: the file says rope.scaling.yarn_truncate = %s, the graph uses %s (LLAMA_ROPE_YARN_TRUNCATE=gguf follows the file)\n",
++                    __func__, in_file ? "true" : "false", hparams.yarn_truncate ? "true" : "false");
++        } else if (!want.empty()) {
++            LLAMA_LOG_INFO("%s: rope.scaling.yarn_truncate = %s (LLAMA_ROPE_YARN_TRUNCATE=%s%s)\n", __func__,
++                    hparams.yarn_truncate ? "true" : "false", want.c_str(), has_key ? "" : "; the file has no such key");
++        }
++    }
+ 
+     // rope_freq_base (optional)
+     hparams.rope_freq_base_train = 10000.0f;
+@@ -3010,6 +3032,7 @@ llama_rope_params llama_model::get_rope_params(const llama_cparams & cparams, in
+     res.attn_factor = cparams.yarn_attn_factor;
+     res.beta_fast   = cparams.yarn_beta_fast;
+     res.beta_slow   = cparams.yarn_beta_slow;
++    res.truncate    = hparams.yarn_truncate;
+     res.factors     = get_rope_factors(cparams, il);
+ 
+     return res;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index d7285d2..0cea3de 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -815,6 +815,7 @@ struct llama_rope_params {
+     float attn_factor = 0.0f;
+     float beta_fast   = 0.0f;
+     float beta_slow   = 0.0f;
++    bool  truncate    = true; // YaRN correction range rounded to whole dims (llama_hparams::yarn_truncate)
+ 
+     ggml_tensor * factors = nullptr;
+     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
+diff --git a/src/models/gptoss-shadow.cpp b/src/models/gptoss-shadow.cpp
+index 0c6960d..389c0c5 100644
+--- a/src/models/gptoss-shadow.cpp
++++ b/src/models/gptoss-shadow.cpp
+@@ -303,6 +303,9 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
+             const auto & rp = src.rope;
+             q = ggml_rope_ext(ctx0, q, inp_kvb->pos, rp.factors, rp.n_rot, rp.type, rp.n_ctx_orig, rp.freq_base,
+                     rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
++            if (!rp.truncate) {
++                q = ggml_rope_set_truncate(q, false);   // the target's own YaRN convention (LLAMA_ROPE_YARN_TRUNCATE)
++            }
+         }
+         if (src.k_rot) {
+             q = llama_mul_mat_hadamard(ctx0, q, src.k_rot);   // the cache keeps keys rotated (quantized K)

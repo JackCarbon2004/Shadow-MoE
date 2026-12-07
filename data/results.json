@@ -1,0 +1,139 @@
+{
+  "_about": "Every number on the page, the curve and the README comes from this file. SOURCES.md names the readout behind each one.",
+  "metric": "decode tokens/s relative to demand loading, derived as demand ms/token / arm ms/token - 1 for each pair (paired by repeat), mean of the pairs; the raw measure is decode time per token (ms/token), teacher-forced, batch 1",
+  "recall_set": {
+    "name": "HS20-gate",
+    "description": "16 held-out windows of trace shard 20 (gpt-oss-120b routing), positions 511-638, all 36 layers: 73,728 (position, layer) lookups. Recall@4 of the live hints against the Hugging Face reference router's top-4."
+  },
+  "setup": {
+    "target": "gpt-oss-120b, ggml-org MXFP4 GGUF",
+    "card": "RTX 4090 24 GB, PCIe gen 4 x16",
+    "resident": "20% of expert bytes in the GPU expert cache",
+    "baseline": "demand: the same build with no hints; llama.cpp's GPU expert cache (--moe-cache-mib) loads each miss on demand",
+    "transport": "demand-first pump: lead 36 layers, at most 3 experts queued or in flight, hints released in 6 chunks",
+    "windows": "16 fresh held-out windows, prompt 512 + 128 teacher-forced tokens each",
+    "batch": 1,
+    "seeds": "one seed per shadow",
+    "pairs": 3
+  },
+  "hosts": {
+    "A": {
+      "experiment": "E2",
+      "cpu": "AMD EPYC 7452, 10 threads of CPU quota",
+      "ram_gb_reported": 503,
+      "demand_ms": 21.583,
+      "oracle_pump_pct": -20.1,
+      "oracle_pump_ms": 17.261,
+      "oracle_pump_tokps_pct": 25.2
+    },
+    "B": {
+      "experiment": "E3",
+      "cpu": "AMD EPYC 7282, 13 threads of CPU quota",
+      "ram_gb_reported": 440,
+      "demand_ms": 24.013,
+      "oracle_pump_pct": -17.98,
+      "oracle_pump_ms": 19.68,
+      "oracle_pump_tokps_pct": 21.92
+    }
+  },
+  "oracle_recall_hs20": 91.43,
+  "oracle_note": "The oracle replays the engine's own routes, recorded by the first demand run. On HS20-gate the engine's routes agree with the HF reference at 91.43% (exact top-4 set 72.99%).",
+  "models": [
+    {
+      "id": "token-only-360",
+      "name": "Token-only shadow (width 360)",
+      "params": "1.29B",
+      "reads": "the token stream only",
+      "recall_hs20": 61.68,
+      "host": "A",
+      "ms": 19.968,
+      "pct": -7.48,
+      "per_pair": [
+        -7.63,
+        -7.4,
+        -7.41
+      ],
+      "gguf": "token-only-360.f16.gguf",
+      "gguf_bytes": 2581721568,
+      "gguf_sha256": "71a9d3c7ad3f75574e42c355824334ab3e9a3fd7b8922a86a8e59d6975bbb3e3",
+      "extra": "calibration sidecar token-only-360.calib.gguf (100,896 B), gate 0.5",
+      "tokps_pct": 8.08,
+      "tokps_per_pair": [
+        8.26,
+        7.99,
+        8.01
+      ]
+    },
+    {
+      "id": "kv-borrow-360",
+      "name": "KV-borrow shadow (width 360)",
+      "params": "1,304.2M (1.117% of the target)",
+      "reads": "the token stream plus the target's own KV cache for earlier tokens",
+      "recall_hs20": 68.78,
+      "host": "A",
+      "ms": 19.705,
+      "pct": -8.7,
+      "per_pair": [
+        -8.86,
+        -8.59,
+        -8.65
+      ],
+      "gguf": "kv-borrow-360.f16.gguf",
+      "gguf_bytes": 2608507808,
+      "gguf_sha256": "c64c751daf31713d95b68f7d3ac752243044207e883b681889381d67f87b0b7a",
+      "tokps_pct": 9.53,
+      "tokps_per_pair": [
+        9.72,
+        9.4,
+        9.47
+      ]
+    },
+    {
+      "id": "kv-borrow-512",
+      "name": "KV-borrow shadow (width 512)",
+      "params": "2,583.3M (2.212% of the target)",
+      "reads": "the token stream plus the target's own KV cache for earlier tokens",
+      "recall_hs20": 70.99,
+      "host": "B",
+      "ms": 22.006,
+      "pct": -8.36,
+      "per_pair": [
+        -8.24,
+        -8.62,
+        -8.21
+      ],
+      "gguf": "kv-borrow-512.f16.gguf",
+      "gguf_bytes": 5166689824,
+      "gguf_sha256": "1426f676485faae10b40638a70ffc68f5af33c55bd3d4055b2796f30835467ea",
+      "tokps_pct": 9.12,
+      "tokps_per_pair": [
+        8.98,
+        9.43,
+        8.94
+      ]
+    }
+  ],
+  "host_B_kv_borrow_360": {
+    "_note": "the same KV-borrow 360 shadow, re-measured on host B, paired with the 512",
+    "ms": 22.139,
+    "pct": -7.8,
+    "per_pair": [
+      -7.69,
+      -8.03,
+      -7.69
+    ],
+    "tokps_pct": 8.46,
+    "tokps_per_pair": [
+      8.33,
+      8.73,
+      8.33
+    ]
+  },
+  "_tokps_source": "computed from the runs' JSON files (mean_ms), paired by repeat; the oracle (one run) against demand repeat 1, as the readouts' oracle percentages are",
+  "fresh_clone_check": {
+    "_note": "host C, a rented RTX 4090, README followed verbatim (2026-12-07); KV-borrow 360, 20% resident, 3 pairs each, logits identical",
+    "hs20_tokps_pct": 7.0,
+    "book_tokps_pct": 8.3,
+    "run_sh": "shadow enabled; text byte-identical with SHADOW=off at TEMP=0"
+  }
+}

@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shadow-MoE: prefetching gpt-oss-120b's experts in llama.cpp</title>
+<style>
+  :root { --ink: #1f2328; --muted: #57606a; --line: #d0d7de; --accent: #0969da; --bg: #ffffff; --soft: #f6f8fa; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 16px/1.55 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { font-size: 28px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 20px; margin: 40px 0 12px; }
+  p { margin: 0 0 12px; }
+  .lede { color: var(--muted); margin-bottom: 24px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14.5px; margin: 8px 0 12px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .note { font-size: 14px; color: var(--muted); }
+  .wrap { overflow-x: auto; }
+  img { max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; }
+  code { font: 13.5px ui-monospace, SFMono-Regular, Consolas, monospace; background: var(--soft); padding: 1px 4px;
+         border-radius: 4px; }
+  a { color: var(--accent); }
+  footer { margin-top: 40px; font-size: 14px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Shadow-MoE: forecasting gpt-oss-120b's expert picks so llama.cpp can prefetch them</h1>
+  <p class="lede"><b>Mild, preliminary speedups: about 7–9.5% more decode tokens/s across our runs, on a modified llama.cpp, on one RTX 4090 at a time.</b> A small shadow model mirrors gpt-oss-120b's structure and predicts its expert selections in advance, so
+    experts can start crossing PCIe early. No speculative decoding, no quantization beyond gpt-oss-120b's own released
+    MXFP4 weights. Outputs unchanged: logits identical to demand loading in every timed run. Against on-demand expert
+    loading with 20% of expert weights in VRAM, not stock llama.cpp offload. One 4090, batch 1, contexts of at most
+    1,024 tokens, in our benchmark program; server support is next.</p>
+  <p class="lede"><b>Next:</b> results on Inkling 2 Mini, an open-weights MoE, are coming soon.</p>
+
+  <h2>The ladder</h2>
+  <p>RTX 4090, gpt-oss-120b, 20% of expert weights on the GPU, batch 1, host A (experiment E2). Decode tokens/s
+    relative to demand loading on the same box, mean of 3 pairs; the raw measure, ms per token, is beside it.</p>
+  <div class="wrap"><table>
+    <tr><th>Arm</th><th class="num">ms per token</th><th class="num">Decode tokens/s vs demand</th></tr>
+    <tr><td>Demand loading: llama.cpp's GPU expert cache, misses loaded on demand, no hints</td>
+        <td class="num">21.583 ms</td><td class="num">—</td></tr>
+    <tr><td>Token-only shadow (width 360)</td><td class="num">19.968 ms</td><td class="num"><b>+8.08%</b></td></tr>
+    <tr><td>KV-borrow shadow (width 360): also reads the target's KV cache</td>
+        <td class="num">19.705 ms</td><td class="num"><b>+9.53%</b></td></tr>
+    <tr><td>Perfect predictor: replays the engine's own routes (1 run)</td>
+        <td class="num">17.261 ms</td><td class="num"><b>+25.2%</b></td></tr>
+  </table></div>
+  <p class="note">The KV-borrow shadow's edge over the token-only shadow is <b>AMBIGUOUS</b>: 1.3% faster, against a
+    2% bar set before the run. One card, one seed, batch 1.</p>
+
+  <h2>Recall to speed</h2>
+  <img src="curve.svg" alt="Two panels, one per host, decode tokens/s gained over demand loading against recall. Host A: token-only shadow at recall 61.68 and +8.08%, KV-borrow 360 at 68.78 and +9.53%, perfect predictor at 91.43 and +25.2%. Host B: KV-borrow 360 at 68.78 and +8.46%, KV-borrow 512 at 70.99 and +9.12%, perfect predictor at 91.43 and +21.9%." width="860" height="420">
+  <p class="note">Dots are measurements. Dashed lines are interpolations within one host, and no line crosses hosts:
+    host B is about 11% slower at demand, so its percentages are not comparable with host A's. The y axis is decode
+    tokens/s relative to demand loading. Recall is on
+    HS20-gate: 16 held-out windows, positions 511–638, all 36 layers, top-4 against the reference router.</p>
+
+  <h2>Models</h2>
+  <div class="wrap"><table>
+    <tr><th>Model</th><th class="num">Recall@4, HS20-gate</th><th>Decode tokens/s vs demand</th>
+        <th>Card</th><th class="num">% resident</th><th>Host</th><th>Repro</th></tr>
+    <tr><td>Token-only shadow, width 360 (1.29B)</td><td class="num">61.68</td>
+        <td><b>+8.08%</b> (19.968 against 21.583 ms/token; perfect predictor +25.2%)</td>
+        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>bench/repro_e2.sh</code></td></tr>
+    <tr><td>KV-borrow shadow, width 360 (1.30B, 1.117% of the target)</td><td class="num">68.78</td>
+        <td><b>+9.53%</b> (19.705 against 21.583 ms/token; perfect predictor +25.2%)</td>
+        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>bench/repro_e2.sh</code></td></tr>
+    <tr><td>KV-borrow shadow, width 512 (2.58B, 2.212% of the target)</td><td class="num">70.99</td>
+        <td><b>+9.12%</b> (22.006 against 24.013 ms/token; perfect predictor +21.9%)</td>
+        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td><b>B (E3)</b></td>
+        <td><code>SHADOW=512 WITH_512=1 ./bench.sh</code></td></tr>
+  </table></div>
+  <p class="note">The width-512 row was measured on a different host. There, the width-360 KV-borrow shadow measured
+    +8.46%, and the 512 was 0.60% faster in 3 of 3 pairs, under a 1% bar: AMBIGUOUS.</p>
+
+  <footer>
+    Try it: <code>./bench.sh</code> benchmarks your box and prints one line;
+    <a href="https://github.com/JackCarbon2004/Shadow-MoE/issues/new?template=benchmark-result.yml">share it here</a>. Weights:
+    <a href="https://huggingface.co/Carbon04/Shadow-MoE">huggingface.co/Carbon04/Shadow-MoE</a>. Code, the llama.cpp fork
+    (upstream <code>2392423</code> + 16 patches), weights and caveats: <a href="https://github.com/JackCarbon2004/Shadow-MoE">github.com/JackCarbon2004/Shadow-MoE</a>.
+    Measured on RTX 4090s (a fresh-clone check gave +7.00% on our windows, +8.30% on the bundled book); tell us yours.
+  </footer>
+</main>
+</body>
+</html>

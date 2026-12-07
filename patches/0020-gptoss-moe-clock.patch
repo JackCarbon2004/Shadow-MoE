@@ -1,0 +1,1674 @@
+From 5bfb0f778cb91840062ee16dcb76108744d60197 Mon Sep 17 00:00:00 2001
+From: Shadow-MoE authors <noreply@invalid>
+Date: Mon, 30 Nov 2026 05:41:35 -0800
+Subject: [PATCH] llama: MoE cache clock (0013) for the gpt-oss branch: clock
+ v2 files, llama-moe-cache from shadow-anchor eea8f39, CUDA timing-event procs
+
+Port of shadow-anchor a822532 + eea8f39 to shadow-oss. llama-moe-cache.{h,cpp} and the cache tests are taken whole from
+eea8f39: a superset of shadow-oss's, adding the clock hooks and the default-off event pool, per-expert events and pump
+(0008/0011). ggml-cuda.cu gains only the three timing-event procs (new_timing, query, elapsed_ms) behind
+ggml_backend_reg_get_proc_address; ggml-cuda.h is untouched. Laptop: llama-shadow-cache-test 14/14 (clock_timeline,
+clock_full); tiny gpt-oss target on the RTX 3060: demand/oracle with the clock on and off give the same logits hash.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/include/ggml-cuda-clock.h                |  24 +
+ ggml/src/ggml-cuda/ggml-cuda.cu               |  53 ++
+ src/CMakeLists.txt                            |   1 +
+ src/llama-moe-cache.cpp                       | 337 +++++++++++-
+ src/llama-moe-cache.h                         |   8 +
+ src/llama-moe-clock.cpp                       | 485 ++++++++++++++++++
+ src/llama-moe-clock.h                         | 205 ++++++++
+ tools/shadow-cache-test/shadow-cache-test.cpp | 206 ++++++++
+ 8 files changed, 1309 insertions(+), 10 deletions(-)
+ create mode 100644 ggml/include/ggml-cuda-clock.h
+ create mode 100644 src/llama-moe-clock.cpp
+ create mode 100644 src/llama-moe-clock.h
+
+diff --git a/ggml/include/ggml-cuda-clock.h b/ggml/include/ggml-cuda-clock.h
+new file mode 100644
+index 0000000..77010b2
+--- /dev/null
++++ b/ggml/include/ggml-cuda-clock.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++// Timing events for the MoE cache's clock (src/llama-moe-clock.h, LLAMA_MOE_CACHE_CLOCK), kept out of ggml-cuda.h so that
++// changing them does not rebuild every CUDA source. Reached through ggml_backend_reg_get_proc_address(reg, name) of the
++// CUDA backend registry:
++//   "ggml_backend_cuda_event_new_timing" : an event with timing enabled (ggml's own events disable it); recorded with
++//                                          ggml_backend_event_record, freed with ggml_backend_event_free
++//   "ggml_backend_cuda_event_query"      : 1 if the event's last record has completed, 0 if not yet, -1 on error
++//   "ggml_backend_cuda_event_elapsed_ms" : end - start in ms (cudaEventElapsedTime), false unless both have completed
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#ifdef  __cplusplus
++extern "C" {
++#endif
++
++typedef ggml_backend_event_t (*ggml_backend_cuda_event_new_timing_t)(ggml_backend_dev_t dev);
++typedef int                  (*ggml_backend_cuda_event_query_t)(ggml_backend_event_t event);
++typedef bool                 (*ggml_backend_cuda_event_elapsed_ms_t)(ggml_backend_event_t start, ggml_backend_event_t end, float * ms);
++
++#ifdef  __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d09182b..aee1972 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6912,6 +6912,50 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
+ #endif
+ }
+ 
++// The MoE cache clock's timing events (ggml-cuda-clock.h): reached only through ggml_backend_reg_get_proc_address.
++static ggml_backend_event_t ggml_backend_cuda_event_new_timing(ggml_backend_dev_t dev) {
++#ifdef GGML_CUDA_NO_PEER_COPY
++    GGML_UNUSED(dev);
++    return nullptr;
++#else
++    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *)dev->context;
++
++    ggml_cuda_set_device(dev_ctx->device);
++
++    cudaEvent_t event;
++    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDefault));
++
++    return new ggml_backend_event {
++        /* .device  = */ dev,
++        /* .context = */ event,
++    };
++#endif
++}
++
++static int ggml_backend_cuda_event_query(ggml_backend_event_t event) {
++    if (!event) {
++        return -1;
++    }
++    const cudaError_t err = cudaEventQuery((cudaEvent_t)event->context);
++    if (err == cudaSuccess) {
++        return 1;
++    }
++    (void) cudaGetLastError(); // cudaErrorNotReady is not an error here
++    return err == cudaErrorNotReady ? 0 : -1;
++}
++
++static bool ggml_backend_cuda_event_elapsed_ms(ggml_backend_event_t start, ggml_backend_event_t end, float * ms) {
++    if (!start || !end || !ms) {
++        return false;
++    }
++    const cudaError_t err = cudaEventElapsedTime(ms, (cudaEvent_t)start->context, (cudaEvent_t)end->context);
++    if (err != cudaSuccess) {
++        (void) cudaGetLastError();
++        return false;
++    }
++    return true;
++}
++
+ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+     GGML_UNUSED(dev);
+ 
+@@ -7055,6 +7099,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
++    if (strcmp(name, "ggml_backend_cuda_event_new_timing") == 0) {
++        return (void *)ggml_backend_cuda_event_new_timing;
++    }
++    if (strcmp(name, "ggml_backend_cuda_event_query") == 0) {
++        return (void *)ggml_backend_cuda_event_query;
++    }
++    if (strcmp(name, "ggml_backend_cuda_event_elapsed_ms") == 0) {
++        return (void *)ggml_backend_cuda_event_elapsed_ms;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 82841b3..68766a6 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(LLAMA_CORE_SOURCES
+     llama-kv-cache-dsv4.cpp
+     llama-memory.cpp
+     llama-moe-cache.cpp
++    llama-moe-clock.cpp
+     llama-shadow.cpp
+     llama-memory-hybrid.cpp
+     llama-memory-hybrid-iswa.cpp
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 3c88776..ac4fa99 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-moe-cache.h"
++#include "llama-moe-clock.h"
+ 
+ #include "llama-graph.h"
+ #include "llama-impl.h"
+@@ -13,6 +14,8 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <memory>
++#include <mutex>
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
+@@ -20,9 +23,48 @@
+ 
+ namespace {
+ 
++// LLAMA_MOE_CACHE_EVENT_POOL=1: upload events are recycled instead of created and destroyed for every batch. Safe because
++// a stream wait captures the event's most recent record when it is queued, and a batch's event is only synchronized
++// through the batch, which returns it to the pool when its last slot lets go of it.
++struct moe_cache_event_pool {
++    std::mutex                        mtx;
++    std::vector<ggml_backend_event_t> free_events;
++    size_t                            created = 0;
++    size_t                            reused  = 0;
++    ~moe_cache_event_pool() {
++        for (ggml_backend_event_t ev : free_events) {
++            ggml_backend_event_free(ev);
++        }
++    }
++    ggml_backend_event_t get(ggml_backend_dev_t dev) {
++        {
++            std::lock_guard<std::mutex> lk(mtx);
++            if (!free_events.empty()) {
++                ggml_backend_event_t ev = free_events.back();
++                free_events.pop_back();
++                reused++;
++                return ev;
++            }
++            created++;
++        }
++        return ggml_backend_event_new(dev);
++    }
++    void put(ggml_backend_event_t ev) {
++        std::lock_guard<std::mutex> lk(mtx);
++        free_events.push_back(ev);
++    }
++};
++
+ struct moe_cache_prefetch_batch {
+     ggml_backend_event_ptr event;
+     bool joined = false; // the compute stream has a dependency on this upload
++    int32_t clock_id = -1; // LLAMA_MOE_CACHE_CLOCK: the batch's record
++    std::shared_ptr<moe_cache_event_pool> pool; // set: the event goes back to this pool
++    ~moe_cache_prefetch_batch() {
++        if (pool && event) {
++            pool->put(event.release());
++        }
++    }
+ };
+ 
+ struct moe_cache_prefetch_slot {
+@@ -39,6 +81,10 @@ struct moe_cache_prefetch_stats {
+     size_t  demand_evictions   = 0;
+     size_t  prefetch_evictions = 0;
+     int64_t sync_wait_us       = 0;
++    // LLAMA_MOE_CACHE_CLOCK: the clock and the current lookup's record, if set; each join is reported just before its
++    // wait (llama_moe_clock::lookup_join: 0 = a hit, 1 = demand reuses a reserved slot, 2 = an expired one)
++    llama_moe_clock * clock        = nullptr;
++    int32_t           clock_lookup = -1;
+ };
+ 
+ struct moe_cache_hint {
+@@ -221,6 +267,9 @@ struct moe_cache_lru {
+         }
+         auto & batch = prefetched[s].batch;
+         if (!batch->joined) {
++            if (stats.clock && batch->clock_id >= 0) {
++                stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 0);
++            }
+             ggml_backend_event_wait(backend, batch->event.get());
+             batch->joined = true;
+             stats.waits++;
+@@ -334,6 +383,9 @@ struct moe_cache_lru {
+                 s = victim(il, UINT64_MAX);
+                 GGML_ASSERT(s >= 0 && prefetched[s].batch);
+                 auto & batch = prefetched[s].batch;
++                if (stats.clock && batch->clock_id >= 0 && !batch->joined) {
++                    stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 1);
++                }
+                 const int64_t t0 = ggml_time_us();
+                 ggml_backend_event_synchronize(batch->event.get());
+                 stats.sync_wait_us += ggml_time_us() - t0;
+@@ -343,6 +395,9 @@ struct moe_cache_lru {
+             if (!prefetched.empty() && prefetched[s].batch) {
+                 auto & batch = prefetched[s].batch;
+                 if (!batch->joined) {
++                    if (stats.clock && batch->clock_id >= 0) {
++                        stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 2);
++                    }
+                     ggml_backend_event_wait(backend, batch->event.get());
+                     batch->joined = true;
+                     stats.reuse_waits++;
+@@ -615,6 +670,43 @@ void llama_moe_hint_queue::drain(uint64_t epoch, int32_t cur_pos, int32_t cur_vi
+     }
+ }
+ 
++void llama_moe_hint_queue::ingest(uint64_t epoch, int32_t cur_pos, int32_t cur_visit) {
++    const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
++    if (n_vis <= 0 || cur_pos < 0 || cur_visit < 0 || cur_visit >= n_vis) {
++        return;
++    }
++    std::vector<llama_moe_hint> drained;
++    uint64_t cur_active_epoch = 0;
++    {
++        std::lock_guard<std::mutex> lock(mtx_);
++        cur_active_epoch = active_epoch_;
++        drained.swap(inbox_);
++    }
++    const int64_t cur_ord = (int64_t) cur_pos * n_vis + cur_visit;
++    for (auto & h : drained) {
++        if (h.epoch != epoch || h.epoch != cur_active_epoch) {
++            sched_stats_.retired_epoch++;
++            continue;
++        }
++        const int64_t dest_ord = (int64_t) h.pos * n_vis + h.visit;
++        if (dest_ord <= cur_ord) {
++            sched_stats_.retired_late++;
++            continue;
++        }
++        auto it = timeline_.find(dest_ord);
++        if (it == timeline_.end()) {
++            timeline_entry entry;
++            entry.hint = std::move(h);
++            timeline_.emplace(dest_ord, std::move(entry));
++        } else if (h.generation > it->second.hint.generation) {
++            it->second.hint = std::move(h);
++            sched_stats_.superseded++;
++        } else {
++            sched_stats_.ignored_stale_gen++;
++        }
++    }
++}
++
+ void llama_moe_hint_queue::collect_to_issue(int32_t cur_pos, int32_t cur_visit, int64_t now_us, std::vector<issued_hint> & out) {
+     out.clear();
+     const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
+@@ -715,6 +807,7 @@ struct llama_moe_cache::impl {
+         size_t buf_size = 0;
+         ggml_backend_ptr prefetch_backend;
+         ggml_backend_event_ptr prefetch_ready;
++        std::shared_ptr<moe_cache_event_pool> event_pool; // LLAMA_MOE_CACHE_EVENT_POOL / LLAMA_MOE_CACHE_EXPERT_EVENTS
+     };
+ 
+     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
+@@ -796,12 +889,27 @@ struct llama_moe_cache::impl {
+     bool prefetch_enabled = false;
+     moe_cache_prefetch_stats prefetch_stats;
+     std::vector<moe_cache_lru::fill> prefetch_fills;
++    // LLAMA_MOE_CACHE_EXPERT_EVENTS=1: one event per prefetched expert, uploaded in hint order (the shadow's descending
++    // score), so the target waits only for the expert it reads, not for the whole visit's batch. Implies the event pool.
++    bool expert_events = false;
++    std::vector<std::shared_ptr<moe_cache_prefetch_batch>> prefetch_batches;
++    std::vector<moe_cache_lru::fill> one_fill;
+ 
+     llama_moe_hint_queue live_queue;
+     llama_moe_cache_ubatch_info ubatch_info;
+     std::vector<llama_moe_hint_queue::issued_hint> live_issued;
+     mutable bool stats_logged = false;
+ 
++    // LLAMA_MOE_CACHE_CLOCK (llama-moe-clock.h): started at the first lookup, finished in log_stats
++    std::unique_ptr<llama_moe_clock> clock;
++    bool clock_tried = false;
++    llama_moe_clock_cpu clock_cpu; // the current lookup's CPU sections (issue_hint_upload adds to the issue parts)
++    uint64_t clock_epoch = 0;
++    int32_t  clock_pos   = INT32_MIN;
++    int32_t  clock_visit = -1;  // the current lookup's visit within its token
++    int32_t  clock_issue_pos = -1, clock_issue_visit = -1; // where the live prefetches being issued come from
++    bool     clock_pumped = false;
++
+     // slot maps in host memory
+     ggml_context_ptr ctx_host;
+     ggml_backend_buffer_ptr buf_host;
+@@ -1210,13 +1318,27 @@ struct llama_moe_cache::impl {
+             }
+             d.prefetch_ready.reset(ggml_backend_event_new(dev));
+             if (d.prefetch_ready) {
+-                d.prefetch_backend.reset(ggml_backend_dev_init(dev, nullptr));
++                // LLAMA_PREFETCH_STREAM_PRIO=high|<int>: the expert uploads' stream priority (default: CUDA's lowest)
++                const char * uprio = getenv("LLAMA_PREFETCH_STREAM_PRIO");
++                const std::string uparams = uprio && *uprio ? std::string("stream_priority=") + uprio : std::string();
++                d.prefetch_backend.reset(ggml_backend_dev_init(dev, uparams.empty() ? nullptr : uparams.c_str()));
+             }
+         }
+         if (std::none_of(devices.begin(), devices.end(), [](const device & d) { return bool(d.prefetch_backend); })) {
+             LLAMA_LOG_WARN("llama_moe_cache: prefetch disabled (no CUDA cache device with events)\n");
+             return false;
+         }
++        {
++            auto env_on = [](const char * name) { const char * v = getenv(name); return v && *v && std::atoi(v) != 0; };
++            expert_events = env_on("LLAMA_MOE_CACHE_EXPERT_EVENTS");
++            const bool pool = expert_events || env_on("LLAMA_MOE_CACHE_EVENT_POOL");
++            for (device & d : devices) {
++                if (pool && d.prefetch_backend) {
++                    d.event_pool = std::make_shared<moe_cache_event_pool>();
++                }
++            }
++            LLAMA_LOG_INFO("llama_moe_cache: upload events: pool = %d, per expert = %d\n", pool ? 1 : 0, expert_events ? 1 : 0);
++        }
+ 
+         bool pageable = false;
+         for (group & g : groups) {
+@@ -1304,8 +1426,10 @@ struct llama_moe_cache::impl {
+         }
+     }
+ 
++    // t_pos / t_visit / t_lead: the hint's target and lead (live hints), for LLAMA_MOE_CACHE_CLOCK only
+     bool issue_hint_upload(const group & current_group, int32_t current_layer, int32_t target_layer,
+-            const std::vector<int32_t> & hint_ids, uint64_t dest_lookup) {
++            const std::vector<int32_t> & hint_ids, uint64_t dest_lookup,
++            int32_t t_pos = -1, int32_t t_visit = -1, int32_t t_lead = -1) {
+         if (target_layer < 0 || (size_t) target_layer >= layers.size() || layers[target_layer].ig < 0) {
+             return true;
+         }
+@@ -1318,6 +1442,7 @@ struct llama_moe_cache::impl {
+         }
+ 
+         prefetch_fills.clear();
++        prefetch_batches.clear();
+         std::shared_ptr<moe_cache_prefetch_batch> batch;
+         for (int32_t e : hint_ids) {
+             if (e < 0 || e >= g.lru.n_expert || g.lru.slot_map[il][e] < g.n_slots) {
+@@ -1327,13 +1452,21 @@ struct llama_moe_cache::impl {
+             if (s < 0) {
+                 break;
+             }
+-            if (!batch) {
+-                ggml_backend_event_ptr event(ggml_backend_event_new(ggml_backend_get_device(d.backend)));
++            if (!batch || expert_events) {
++                const int64_t t_ev = clock ? ggml_time_us() : 0;
++                const ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
++                ggml_backend_event_ptr event(d.event_pool ? d.event_pool->get(dev) : ggml_backend_event_new(dev));
+                 if (!event) {
+                     return false;
+                 }
+                 batch = std::make_shared<moe_cache_prefetch_batch>();
+                 batch->event = std::move(event);
++                batch->pool  = d.event_pool;
++                prefetch_batches.push_back(batch);
++                if (clock) {
++                    clock_cpu.issue_event += ggml_time_us() - t_ev;
++                    clock_cpu.issued_batches++;
++                }
+             }
+             const float crf = g.lru.decayed_crf(il, g.lru.make_key(il, e));
+             const int c = crf < 1.0f ? 0 : std::min(moe_cache_lru::n_class - 1, (int) std::log2(crf));
+@@ -1349,14 +1482,54 @@ struct llama_moe_cache::impl {
+         }
+ 
+         // On another device, earlier graph splits can still read the bank.
++        const int64_t t_rd = clock ? ggml_time_us() : 0;
+         if (current_group.id != g.id) {
+             ggml_backend_event_record(d.prefetch_ready.get(), d.backend);
+             ggml_backend_event_wait(d.prefetch_backend.get(), d.prefetch_ready.get());
+         }
+-        std::sort(prefetch_fills.begin(), prefetch_fills.end(),
+-                [](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return a.expert < b.expert; });
+-        const size_t bytes = upload(d.prefetch_backend.get(), l, g, prefetch_fills);
+-        ggml_backend_event_record(batch->event.get(), d.prefetch_backend.get());
++        if (clock) {
++            clock_cpu.issue_record += ggml_time_us() - t_rd;
++        }
++        size_t bytes = 0;
++        ggml_backend_t copy_stream = d.prefetch_backend.get();
++        auto clock_begin = [&](moe_cache_prefetch_batch & b) {
++            if (clock) {
++                b.clock_id = clock->batch_begin(copy_stream, ggml_time_us(), t_pos, t_visit, target_layer, t_lead,
++                        clock_issue_pos, clock_issue_visit, clock_pumped);
++            }
++        };
++        auto clock_end = [&](const moe_cache_prefetch_batch & b, size_t n, size_t nb) {
++            if (clock && b.clock_id >= 0) {
++                clock->batch_end(b.clock_id, copy_stream, (int32_t) n, nb);
++            }
++        };
++        // the upload calls and the event record (with the clock's own marks, timed with the record) of one batch
++        auto upload_batch = [&](moe_cache_prefetch_batch & b, const std::vector<moe_cache_lru::fill> & f) {
++            const int64_t t0 = clock ? ggml_time_us() : 0;
++            clock_begin(b);
++            const int64_t t1 = clock ? ggml_time_us() : 0;
++            const size_t nb = upload(copy_stream, l, g, f);
++            const int64_t t2 = clock ? ggml_time_us() : 0;
++            ggml_backend_event_record(b.event.get(), copy_stream);
++            clock_end(b, f.size(), nb);
++            if (clock) {
++                clock_cpu.issue_upload += t2 - t1;
++                clock_cpu.issue_record += (t1 - t0) + (ggml_time_us() - t2);
++            }
++            return nb;
++        };
++        if (expert_events) {
++            // hint order, one upload and one event per expert
++            for (size_t i = 0; i < prefetch_fills.size(); ++i) {
++                one_fill.assign(1, prefetch_fills[i]);
++                bytes += upload_batch(*prefetch_batches[i], one_fill);
++            }
++        } else {
++            std::sort(prefetch_fills.begin(), prefetch_fills.end(),
++                    [](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return a.expert < b.expert; });
++            bytes = upload_batch(*batch, prefetch_fills);
++        }
++        prefetch_batches.clear();
+         prefetch_stats.issued += prefetch_fills.size();
+         prefetch_stats.bytes  += bytes;
+         return true;
+@@ -1364,8 +1537,12 @@ struct llama_moe_cache::impl {
+ 
+     void issue_live_prefetch(const group & current_group, int32_t current_layer, int32_t cur_pos, int32_t cur_visit, int64_t now_us) {
+         live_queue.collect_to_issue(cur_pos, cur_visit, now_us, live_issued);
++        clock_issue_pos   = cur_pos;
++        clock_issue_visit = cur_visit;
++        clock_pumped      = current_layer < 0; // pump_live_prefetch, at the sampling hook
+         for (const auto & item : live_issued) {
+-            if (!issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead)) {
++            if (!issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead,
++                        item.pos, item.visit, (int32_t) item.lead)) {
+                 LLAMA_LOG_WARN("llama_moe_cache: live prefetch stopped at lookup %llu (CUDA event unavailable)\n",
+                     (unsigned long long) prefetch_lookup);
+                 prefetch_mode = prefetch_mode_t::NONE;
+@@ -1374,6 +1551,55 @@ struct llama_moe_cache::impl {
+         }
+     }
+ 
++    // LLAMA_MOE_CACHE_CLOCK=1|2, LLAMA_MOE_CACHE_CLOCK_DUMP=<path> (implies 1), LLAMA_MOE_CACHE_CLOCK_MARKS=<n>
++    void start_clock(ggml_backend_t backend) {
++        const char * lv   = getenv("LLAMA_MOE_CACHE_CLOCK");
++        const char * path = getenv("LLAMA_MOE_CACHE_CLOCK_DUMP");
++        int level = lv && *lv ? std::atoi(lv) : 0;
++        if (level <= 0 && path && *path) {
++            level = 1;
++        }
++        if (level <= 0) {
++            return;
++        }
++        const char * mk = getenv("LLAMA_MOE_CACHE_CLOCK_MARKS");
++        const long long n_marks = mk && *mk ? std::atoll(mk) : 131072;
++        if (devices.size() != 1) {
++            LLAMA_LOG_WARN("llama_moe_cache: clock: off (%zu cache devices; one is supported)\n", devices.size());
++            return;
++        }
++        const int64_t t0 = ggml_time_us();
++        auto timer = llama_moe_clock_cuda_timer(ggml_backend_get_device(backend), (size_t) std::max(16LL, n_marks));
++        if (!timer) {
++            LLAMA_LOG_WARN("llama_moe_cache: clock: off (no CUDA timing events on this backend)\n");
++            return;
++        }
++        FILE * dump = nullptr;
++        if (path && *path) {
++            dump = std::fopen(path, "w");
++            if (!dump) {
++                LLAMA_LOG_WARN("llama_moe_cache: clock: cannot open the dump '%s'\n", path);
++            }
++        }
++        LLAMA_LOG_INFO("llama_moe_cache: clock: on, level = %d, marks = %zu (created in %.1f ms), dump = '%s'\n", level,
++                timer->capacity(), (ggml_time_us() - t0) / 1000.0, dump ? path : "");
++        clock = std::make_unique<llama_moe_clock>(std::move(timer), level, dump);
++    }
++
++    void finish_clock() const {
++        if (!clock || clock->finished()) {
++            return;
++        }
++        for (const device & d : devices) {
++            ggml_backend_synchronize(d.backend);
++            if (d.prefetch_backend) {
++                ggml_backend_synchronize(d.prefetch_backend.get());
++            }
++        }
++        clock->finish();
++        clock->log();
++    }
++
+     void stop_prefetch(const char * reason) {
+         LLAMA_LOG_WARN("llama_moe_cache: prefetch stopped at lookup %llu (%s)\n", (unsigned long long) prefetch_lookup, reason);
+         prefetch_file.reset();
+@@ -1431,9 +1657,14 @@ struct llama_moe_cache::impl {
+             stop_prefetch("end of MCT1 file");
+             return;
+         }
++        clock_issue_pos   = ubatch_info.pos;
++        clock_issue_visit = clock_visit;
++        clock_pumped      = false;
+         for (size_t i = 0; i < hints.size(); ++i) {
+             const moe_cache_hint & hint = hints[i];
+-            if (!issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1)) {
++            // the replay's target is i + 1 lookups ahead (its visit and token follow from the lookup order)
++            if (!issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1,
++                        -1, -1, (int32_t) (i + 1))) {
+                 stop_prefetch("CUDA event unavailable");
+                 return;
+             }
+@@ -1581,10 +1812,44 @@ struct llama_moe_cache::impl {
+ 
+         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
+ 
++        // LLAMA_MOE_CACHE_CLOCK: R before the readback, L after it, while the compute stream is idle
++        int32_t clock_lookup = -1;
++        if (!clock_tried) {
++            clock_tried = true;
++            start_clock(backend);
++        }
++        if (clock) {
++            const int32_t n_tok = (int32_t) sel->src[0]->ne[1];
++            if (n_tok == 1 && ubatch_info.pos >= 0) {
++                if (ubatch_info.pos != clock_pos || ubatch_info.epoch != clock_epoch) {
++                    clock_pos   = ubatch_info.pos;
++                    clock_epoch = ubatch_info.epoch;
++                    clock_visit = 0;
++                } else {
++                    clock_visit++;
++                }
++            } else {
++                clock_pos   = INT32_MIN;
++                clock_visit = -1;
++            }
++            clock_lookup = clock->lookup_begin(backend, n_tok == 1 ? ubatch_info.pos : -1, clock_visit, il, n_tok);
++            clock_cpu = llama_moe_clock_cpu();
++        }
++        const int64_t t_rb = clock_lookup >= 0 ? ggml_time_us() : 0;
++
+         ids.resize(ggml_nelements(sel));
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
+ 
++        int64_t t_sync = 0;
++        if (clock_lookup >= 0) {
++            t_sync = ggml_time_us();
++            clock_cpu.readback = t_sync - t_rb;
++            clock->lookup_synced(clock_lookup, backend, t_sync);
++            prefetch_stats.clock        = clock.get();
++            prefetch_stats.clock_lookup = clock_lookup;
++        }
++
+         if (trace != nullptr) {
+             write_trace(il, n_used);
+         }
+@@ -1615,10 +1880,17 @@ struct llama_moe_cache::impl {
+         const bool prefetch_clock_active =
+             (prefetch_mode == prefetch_mode_t::REPLAY && bool(prefetch_file)) ||
+             (prefetch_mode == prefetch_mode_t::LIVE);
++        const int64_t t_plan0 = clock_lookup >= 0 ? ggml_time_us() : 0;
++        const int64_t sync0   = prefetch_stats.sync_wait_us;
+         if (!g.lru.plan(ic, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ic == il,
+                 backend, prefetch_clock_active ? prefetch_lookup : UINT64_MAX, prefetch_stats)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+         }
++        if (clock_lookup >= 0) {
++            clock_cpu.plan       = ggml_time_us() - t_plan0;
++            clock_cpu.reuse_sync = prefetch_stats.sync_wait_us - sync0;
++            prefetch_stats.clock = nullptr;
++        }
+         if (has_cpu) {
+             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+             for (int32_t e : l.cpu_experts) {
+@@ -1631,7 +1903,11 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        const int64_t t_up0 = clock_lookup >= 0 ? ggml_time_us() : 0;
+         const size_t bytes = upload(backend, l, g, fills);
++        if (clock_lookup >= 0) {
++            clock_cpu.demand_upload = ggml_time_us() - t_up0;
++        }
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+@@ -1644,8 +1920,16 @@ struct llama_moe_cache::impl {
+         if (!g.lru.prefetched.empty()) {
+             std::copy_n(g.lru.slot_map[ic], g.lru.n_expert, (int32_t *) map);
+         }
++        const int64_t t_sm0 = clock_lookup >= 0 ? ggml_time_us() : 0;
+         ggml_backend_tensor_set_async(backend, dst, map, 0, ggml_nbytes(l.slot_map));
+ 
++        int64_t t_iss0 = 0;
++        if (clock_lookup >= 0) {
++            t_iss0 = ggml_time_us();
++            clock_cpu.slot_map = t_iss0 - t_sm0;
++            clock->lookup_end(clock_lookup, backend, (int32_t) n_hit, (int32_t) (fills.size() + cpu.size()), bytes);
++        }
++
+         if (prefetch_mode == prefetch_mode_t::REPLAY && prefetch_file) {
+             issue_prefetch(g, ic);
+             prefetch_lookup++;
+@@ -1655,6 +1939,12 @@ struct llama_moe_cache::impl {
+             }
+             prefetch_lookup++;
+         }
++        if (clock_lookup >= 0) {
++            const int64_t t_end = ggml_time_us();
++            clock_cpu.issue      = t_end - t_iss0;
++            clock_cpu.after_sync = t_end - t_sync;
++            clock->lookup_exit(clock_lookup, clock_cpu, t_end);
++        }
+         return true;
+     }
+ 
+@@ -1696,6 +1986,12 @@ struct llama_moe_cache::impl {
+                 stats_small.misses + stats_large.misses, prefetch_stats.bytes / 1024.0 / 1024.0,
+                 prefetch_stats.demand_evictions + prefetch_stats.prefetch_evictions,
+                 prefetch_stats.demand_evictions, prefetch_stats.prefetch_evictions);
++            for (const device & d : devices) {
++                if (d.event_pool) {
++                    LLAMA_LOG_INFO("llama_moe_cache: upload event pool: created = %zu, reused = %zu, per expert = %d\n",
++                        d.event_pool->created, d.event_pool->reused, expert_events ? 1 : 0);
++                }
++            }
+         }
+         if (prefetch_mode == prefetch_mode_t::LIVE) {
+             const auto qs = live_queue.stats();
+@@ -1747,6 +2043,7 @@ struct llama_moe_cache::impl {
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }
++        finish_clock();
+     }
+ };
+ 
+@@ -1870,6 +2167,26 @@ void llama_moe_cache::reset_live_hints(uint64_t new_epoch) {
+     pimpl->reset_live_hints(new_epoch);
+ }
+ 
++size_t llama_moe_cache::pump_live_prefetch(uint64_t epoch, int32_t prev_pos) {
++    auto & p = *pimpl;
++    if (p.prefetch_mode != impl::prefetch_mode_t::LIVE || prev_pos < 0 || p.groups.empty() || p.prefetch_lookup == 0) {
++        return 0;
++    }
++    const int32_t last = p.live_queue.n_visits() - 1;
++    const int64_t now  = ggml_time_us();
++    p.live_queue.ingest(epoch, prev_pos, last);
++    // issue as if from the previous token's last lookup: deadlines (lookup + lead) and victim ages then match the
++    // queue's ordinals; no layer is being computed, so no slot is protected as current
++    p.prefetch_lookup--;
++    const size_t before = p.prefetch_stats.issued;
++    p.issue_live_prefetch(p.groups[0], -1, prev_pos, last, now);
++    p.prefetch_lookup++;
++    if (p.clock) {
++        p.clock->add_pump(ggml_time_us() - now);
++    }
++    return p.prefetch_stats.issued - before;
++}
++
+ void llama_moe_cache::set_ubatch_info(const llama_moe_cache_ubatch_info & info) {
+     pimpl->ubatch_info = info;
+ }
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 5f7f5be..eca24fc 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -106,6 +106,9 @@ public:
+     // Target scheduler thread API
+     void drain(uint64_t epoch, int32_t cur_pos, int32_t cur_visit, int32_t cur_slot, int64_t now_us);
+     void collect_to_issue(int32_t cur_pos, int32_t cur_visit, int64_t now_us, std::vector<issued_hint> & out);
++    // as drain, without retiring or deadline accounting for cur: moves the inbox into the timeline (for a pump between
++    // lookups, e.g. the sampling hook issuing the next token's first visits)
++    void ingest(uint64_t epoch, int32_t cur_pos, int32_t cur_visit);
+     void reset(uint64_t new_epoch);
+ 
+     int32_t  visit_of_slot(int32_t target_slot) const;
+@@ -213,6 +216,11 @@ public:
+ 
+     // Target scheduler thread controls
+     void reset_live_hints(uint64_t new_epoch);
++    // Between decodes (the sampling hook, after hints for the next token were submitted): issue the live hints whose
++    // destinations are within the lead window of the previous token's last visit, i.e. the next token's first visits,
++    // instead of waiting for its visit 0 lookup (where visit 0 is already too late). prev_pos = the previous position.
++    // Returns the number of hints issued.
++    size_t pump_live_prefetch(uint64_t epoch, int32_t prev_pos);
+     void set_ubatch_info(const llama_moe_cache_ubatch_info & info);
+ 
+     llama_moe_hint_queue_stats live_hint_stats() const;
+diff --git a/src/llama-moe-clock.cpp b/src/llama-moe-clock.cpp
+new file mode 100644
+index 0000000..a2ab093
+--- /dev/null
++++ b/src/llama-moe-clock.cpp
+@@ -0,0 +1,485 @@
++#include "llama-moe-clock.h"
++
++#include "llama-impl.h"
++
++#include "ggml-cuda-clock.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <string>
++
++namespace {
++
++struct cuda_timer : llama_moe_clock_timer {
++    ggml_backend_cuda_event_query_t      fn_query   = nullptr;
++    ggml_backend_cuda_event_elapsed_ms_t fn_elapsed = nullptr;
++    std::vector<ggml_backend_event_t>    events;
++    size_t next = 0;
++
++    ~cuda_timer() override {
++        for (ggml_backend_event_t ev : events) {
++            ggml_backend_event_free(ev);
++        }
++    }
++    int32_t mark(ggml_backend_t stream) override {
++        if (next >= events.size()) {
++            return -1;
++        }
++        ggml_backend_event_record(events[next], stream);
++        return (int32_t) next++;
++    }
++    int query(int32_t m) override {
++        return m >= 0 && (size_t) m < next ? fn_query(events[m]) : -1;
++    }
++    bool elapsed_ms(int32_t from, int32_t to, double & ms) override {
++        if (from < 0 || to < 0 || (size_t) from >= next || (size_t) to >= next) {
++            return false;
++        }
++        float f = 0.0f;
++        if (!fn_elapsed(events[from], events[to], &f)) {
++            return false;
++        }
++        ms = f;
++        return true;
++    }
++    size_t capacity() const override { return events.size(); }
++};
++
++std::string join_vec(const std::vector<double> & v, const std::vector<int64_t> * n, int prec) {
++    std::string s;
++    char buf[64];
++    for (size_t i = 0; i < v.size(); ++i) {
++        if (i) {
++            s += ',';
++        }
++        if (n && (*n)[i] == 0) {
++            s += '-';
++            continue;
++        }
++        std::snprintf(buf, sizeof(buf), "%.*f", prec, n ? v[i] / (double) (*n)[i] : v[i]);
++        s += buf;
++    }
++    return s;
++}
++
++std::string join_int(const std::vector<int64_t> & v) {
++    std::string s;
++    for (size_t i = 0; i < v.size(); ++i) {
++        if (i) {
++            s += ',';
++        }
++        s += std::to_string(v[i]);
++    }
++    return s;
++}
++
++} // namespace
++
++std::unique_ptr<llama_moe_clock_timer> llama_moe_clock_cuda_timer(ggml_backend_dev_t dev, size_t capacity) {
++    if (dev == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    if (reg == nullptr || std::strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
++        return nullptr;
++    }
++    auto fn_new = (ggml_backend_cuda_event_new_timing_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_new_timing");
++    auto fn_q   = (ggml_backend_cuda_event_query_t)      ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_query");
++    auto fn_el  = (ggml_backend_cuda_event_elapsed_ms_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_elapsed_ms");
++    if (!fn_new || !fn_q || !fn_el) {
++        return nullptr;
++    }
++    auto t = std::make_unique<cuda_timer>();
++    t->fn_query   = fn_q;
++    t->fn_elapsed = fn_el;
++    t->events.reserve(capacity);
++    for (size_t i = 0; i < capacity; ++i) {
++        ggml_backend_event_t ev = fn_new(dev);
++        if (!ev) {
++            break;
++        }
++        t->events.push_back(ev);
++    }
++    if (t->events.empty()) {
++        return nullptr;
++    }
++    return t;
++}
++
++
++static const char * const k_cpu_names[LLAMA_MOE_CLOCK_N_CPU] = {
++    "readback", "plan", "reuse_sync", "demand_upload", "slot_map", "issue", "issue_event", "issue_upload", "issue_record",
++    "after_sync",
++};
++
++static void cpu_array(const llama_moe_clock_cpu & c, int64_t out[LLAMA_MOE_CLOCK_N_CPU]) {
++    out[0] = c.readback;      out[1] = c.plan;         out[2] = c.reuse_sync;   out[3] = c.demand_upload;
++    out[4] = c.slot_map;      out[5] = c.issue;        out[6] = c.issue_event;  out[7] = c.issue_upload;
++    out[8] = c.issue_record;  out[9] = c.after_sync;
++}
++
++llama_moe_clock::llama_moe_clock(std::unique_ptr<llama_moe_clock_timer> timer, int level, FILE * dump) :
++        timer(std::move(timer)), level(level), dump(dump) {
++    lookups.reserve(1 << 14);
++    batches.reserve(1 << 14);
++}
++
++llama_moe_clock::~llama_moe_clock() {
++    if (dump) {
++        fclose(dump);
++    }
++}
++
++int32_t llama_moe_clock::mark(ggml_backend_t stream) {
++    const int64_t t0 = ggml_time_us();
++    const int32_t m = timer->mark(stream);
++    self_acc += ggml_time_us() - t0;
++    return m;
++}
++
++bool llama_moe_clock::take(int n) {
++    if (done_ || tot.full) {
++        tot.dropped++;
++        return false;
++    }
++    if (used + (size_t) n > timer->capacity()) {
++        tot.full = true;
++        tot.dropped++;
++        return false;
++    }
++    used += (size_t) n;
++    return true;
++}
++
++int32_t llama_moe_clock::lookup_begin(ggml_backend_t compute, int32_t pos, int32_t visit, int32_t layer, int32_t n_tokens) {
++    // R now, L at lookup_synced, go at lookup_end
++    if (!take(3)) {
++        return -1;
++    }
++    lookup_rec r;
++    r.pos = pos; r.visit = visit; r.layer = layer; r.n_tokens = n_tokens;
++    r.m_R = mark(compute);
++    lookups.push_back(r);
++    return (int32_t) lookups.size() - 1;
++}
++
++void llama_moe_clock::lookup_synced(int32_t lookup, ggml_backend_t compute, int64_t cpu_us) {
++    if (lookup < 0 || (size_t) lookup >= lookups.size()) {
++        return;
++    }
++    lookup_rec & r = lookups[lookup];
++    self_acc = 0;
++    r.m_L    = mark(compute);
++    r.cpu_us = cpu_us;
++    if (m_origin < 0) {
++        m_origin      = r.m_L;
++        cpu_origin_us = cpu_us;
++        have_cpu_origin = true;
++    }
++    last_synced = lookup;
++}
++
++void llama_moe_clock::lookup_join(int32_t lookup, int32_t batch, int kind) {
++    if (lookup < 0 || batch < 0 || (size_t) lookup >= lookups.size() || (size_t) batch >= batches.size()) {
++        return;
++    }
++    batch_rec & b = batches[batch];
++    if (b.join >= 0) {
++        return;
++    }
++    b.join      = lookup;
++    b.join_kind = (int8_t) kind;
++    const int64_t t0 = ggml_time_us();
++    b.ready     = (int8_t) (b.m_done >= 0 ? timer->query(b.m_done) : -1);
++    self_acc += ggml_time_us() - t0;
++    lookups[lookup].n_join++;
++    if (b.ready == 0) {
++        lookups[lookup].n_join_not_ready++;
++    }
++}
++
++void llama_moe_clock::lookup_end(int32_t lookup, ggml_backend_t compute, int32_t n_hit, int32_t n_miss, size_t miss_bytes) {
++    if (lookup < 0 || (size_t) lookup >= lookups.size()) {
++        return;
++    }
++    lookup_rec & r = lookups[lookup];
++    r.m_go       = mark(compute);
++    r.n_hit      = n_hit;
++    r.n_miss     = n_miss;
++    r.miss_bytes = miss_bytes;
++}
++
++void llama_moe_clock::lookup_exit(int32_t lookup, const llama_moe_clock_cpu & cpu, int64_t cpu_exit_us) {
++    if (lookup < 0 || (size_t) lookup >= lookups.size()) {
++        return;
++    }
++    lookups[lookup].cpu         = cpu;
++    lookups[lookup].cpu_exit_us = cpu_exit_us;
++    lookups[lookup].self_us     = self_acc;
++}
++
++int32_t llama_moe_clock::batch_begin(ggml_backend_t copy, int64_t cpu_us, int32_t target_pos, int32_t target_visit, int32_t target_layer,
++        int32_t lead, int32_t issue_pos, int32_t issue_visit, bool pumped) {
++    if (!take(level >= 2 ? 2 : 1)) {
++        return -1;
++    }
++    batch_rec b;
++    b.cpu_us = cpu_us;
++    b.target_pos = target_pos; b.target_visit = target_visit; b.target_layer = target_layer; b.lead = lead;
++    b.issue_pos = issue_pos; b.issue_visit = issue_visit; b.pumped = pumped;
++    b.anchor = last_synced;
++    if (level >= 2) {
++        b.m_start = mark(copy);
++    }
++    batches.push_back(b);
++    return (int32_t) batches.size() - 1;
++}
++
++void llama_moe_clock::batch_end(int32_t batch, ggml_backend_t copy, int32_t n_experts, size_t bytes) {
++    if (batch < 0 || (size_t) batch >= batches.size()) {
++        return;
++    }
++    batch_rec & b = batches[batch];
++    b.m_done    = mark(copy);
++    b.n_experts = n_experts;
++    b.bytes     = bytes;
++}
++
++double llama_moe_clock::at(int32_t m, bool & ok) {
++    double ms = 0.0;
++    if (m < 0 || m_origin < 0 || !timer->elapsed_ms(m_origin, m, ms)) {
++        ok = false;
++        return -1.0;
++    }
++    return ms;
++}
++
++void llama_moe_clock::finish() {
++    if (done_) {
++        return;
++    }
++    done_ = true;
++    int64_t unresolved = 0;
++    for (lookup_rec & r : lookups) {
++        bool ok = true;
++        r.R  = at(r.m_R, ok);
++        r.L  = at(r.m_L, ok);
++        r.go = at(r.m_go, ok);
++        // the expert kernels are queued after copy() returns
++        r.moe     = r.cpu_exit_us > 0 ? std::max(r.go, r.L + (r.cpu_exit_us - r.cpu_us) / 1000.0) : r.go;
++        r.moe_adj = r.cpu_exit_us > 0 ? std::max(r.go, r.L + (r.cpu_exit_us - r.cpu_us - r.self_us) / 1000.0) : r.go;
++        unresolved += ok ? 0 : 1;
++    }
++    for (batch_rec & b : batches) {
++        bool ok = true;
++        b.done = at(b.m_done, ok);
++        if (b.m_start >= 0) {
++            b.start = at(b.m_start, ok);
++        }
++        unresolved += ok ? 0 : 1;
++        // CPU issue time on the GPU clock: the anchor lookup's L is both (the compute stream was idle there)
++        b.issue = b.anchor >= 0 ? lookups[b.anchor].L + (b.cpu_us - lookups[b.anchor].cpu_us) / 1000.0
++                                : (b.cpu_us - cpu_origin_us) / 1000.0;
++        if (b.join >= 0 && b.done >= 0) {
++            lookup_rec & r = lookups[b.join];
++            r.wait_done = std::max(r.wait_done, b.done);
++        }
++    }
++    if (unresolved > 0) {
++        LLAMA_LOG_WARN("llama_moe_cache: clock: %lld records with unresolved marks\n", (long long) unresolved);
++    }
++
++    // per visit
++    int32_t n_vis = 0;
++    for (const lookup_rec & r : lookups) {
++        n_vis = std::max(n_vis, r.visit + 1);
++    }
++    vis.lookups.assign(n_vis, 0);          vis.stall_ms.assign(n_vis, 0.0);      vis.wait_stall_ms.assign(n_vis, 0.0);
++    vis.launch_gap_ms.assign(n_vis, 0.0);  vis.router_to_moe_ms.assign(n_vis, 0.0);
++    vis.compute_ms.assign(n_vis, 0.0);     vis.compute_n.assign(n_vis, 0);       vis.joined.assign(n_vis, 0);
++    vis.reuse.assign(n_vis, 0);            vis.not_ready.assign(n_vis, 0);       vis.late.assign(n_vis, 0);
++    vis.late_ms.assign(n_vis, 0.0);        vis.issue_to_need_ms.assign(n_vis, 0.0); vis.hit_joins.assign(n_vis, 0);
++    vis.cpu_us.assign(LLAMA_MOE_CLOCK_N_CPU, std::vector<double>(n_vis, 0.0));
++
++    int32_t prev = -1; // previous decode lookup
++    int32_t last_pos = INT32_MIN;
++    for (size_t i = 0; i < lookups.size(); ++i) {
++        const lookup_rec & r = lookups[i];
++        if (r.n_tokens != 1 || r.visit < 0) {
++            prev = -1;
++            continue;
++        }
++        tot.decode_lookups++;
++        if (r.pos != last_pos) {
++            tot.decode_tokens++;
++            last_pos = r.pos;
++        }
++        const double stall  = std::max(0.0, r.go - r.L);
++        const double wstall = r.wait_done >= 0 ? std::max(0.0, r.wait_done - r.L) : 0.0;
++        const double lgap   = std::max(0.0, r.moe - r.go);
++        tot.stall_ms         += stall;
++        tot.wait_stall_ms    += wstall;
++        tot.readback_gpu_ms  += r.L - r.R;
++        tot.launch_gap_ms    += lgap;
++        tot.launch_gap_adj_ms += std::max(0.0, r.moe_adj - r.go);
++        tot.self_us          += (double) r.self_us;
++        tot.router_to_moe_ms += r.moe - r.R;
++        vis.lookups[r.visit]++;
++        vis.stall_ms[r.visit]         += stall;
++        vis.wait_stall_ms[r.visit]    += wstall;
++        vis.launch_gap_ms[r.visit]    += lgap;
++        vis.router_to_moe_ms[r.visit] += r.moe - r.R;
++        int64_t c[LLAMA_MOE_CLOCK_N_CPU];
++        cpu_array(r.cpu, c);
++        for (int k = 0; k < LLAMA_MOE_CLOCK_N_CPU; ++k) {
++            tot.cpu_us[k] += (double) c[k];
++            vis.cpu_us[k][r.visit] += (double) c[k];
++        }
++        if (prev >= 0) {
++            const lookup_rec & p = lookups[prev];
++            if (p.pos == r.pos && r.visit == p.visit + 1) {
++                tot.compute_ms += r.R - p.moe;
++                tot.compute_n++;
++                vis.compute_ms[p.visit] += r.R - p.moe;
++                vis.compute_n[p.visit]++;
++            } else if (r.pos == p.pos + 1 && r.visit == 0) {
++                tot.token_gap_ms += r.R - p.moe;
++                tot.token_gap_n++;
++            }
++        }
++        prev = (int32_t) i;
++    }
++    for (const batch_rec & b : batches) {
++        tot.batches++;
++        if (b.m_start >= 0 && b.start >= 0 && b.done >= 0) {
++            tot.copy_ms += b.done - b.start;
++            tot.copy_n++;
++            tot.copy_bytes += (double) b.bytes;
++        }
++        if (b.join < 0) {
++            continue;
++        }
++        tot.batches_joined++;
++        if (b.join_kind != 0) {
++            // a demand miss waited for the upload into a slot it takes over: a stall, not a hit
++            tot.reuse_syncs++;
++        }
++        const lookup_rec & r = lookups[b.join];
++        const bool not_ready = b.ready == 0;
++        const bool late      = b.done > r.L;
++        const double late_ms = std::max(0.0, b.done - r.L);
++        tot.joined_not_ready += not_ready ? 1 : 0;
++        tot.joined_late      += late ? 1 : 0;
++        tot.late_ms          += late_ms;
++        if (b.join_kind == 0) {
++            tot.issue_to_need_ms += r.L - b.issue;
++            tot.hit_joins++;
++        }
++        if (r.n_tokens == 1 && r.visit >= 0) {
++            vis.joined[r.visit]++;
++            vis.reuse[r.visit]     += b.join_kind != 0 ? 1 : 0;
++            vis.not_ready[r.visit] += not_ready ? 1 : 0;
++            vis.late[r.visit]      += late ? 1 : 0;
++            vis.late_ms[r.visit]   += late_ms;
++            if (b.join_kind == 0) {
++                vis.issue_to_need_ms[r.visit] += r.L - b.issue;
++                vis.hit_joins[r.visit]++;
++            }
++        }
++    }
++
++    if (dump) {
++        std::fprintf(dump, "# llama_moe_cache clock v2: GPU ms from the first lookup's L; CPU ms from the same lookup's CPU time; CPU sections in us\n");
++        std::fprintf(dump, "# L,id,pos,visit,layer,n_tokens,cpu_ms,R_ms,L_ms,go_ms,moe_ms,n_hit,n_miss,miss_bytes,n_join,n_join_not_ready,wait_done_ms,"
++                           "issued_batches,self_us");
++        for (int k = 0; k < LLAMA_MOE_CLOCK_N_CPU; ++k) {
++            std::fprintf(dump, ",%s_us", k_cpu_names[k]);
++        }
++        std::fprintf(dump, "\n");
++        std::fprintf(dump, "# B,id,issue_lookup,issue_pos,issue_visit,pumped,target_pos,target_visit,target_layer,lead,n_experts,bytes,"
++                           "cpu_issue_ms,issue_ms,start_ms,done_ms,join_lookup,join_kind,ready_at_join,need_ms\n");
++        for (size_t i = 0; i < lookups.size(); ++i) {
++            const lookup_rec & r = lookups[i];
++            std::fprintf(dump, "L,%zu,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%zu,%d,%d,%.4f,%d,%lld", i, r.pos, r.visit, r.layer,
++                    r.n_tokens, (r.cpu_us - cpu_origin_us) / 1000.0, r.R, r.L, r.go, r.moe, r.n_hit, r.n_miss, r.miss_bytes,
++                    r.n_join, r.n_join_not_ready, r.wait_done, r.cpu.issued_batches, (long long) r.self_us);
++            int64_t c[LLAMA_MOE_CLOCK_N_CPU];
++            cpu_array(r.cpu, c);
++            for (int k = 0; k < LLAMA_MOE_CLOCK_N_CPU; ++k) {
++                std::fprintf(dump, ",%lld", (long long) c[k]);
++            }
++            std::fprintf(dump, "\n");
++        }
++        for (size_t i = 0; i < batches.size(); ++i) {
++            const batch_rec & b = batches[i];
++            std::fprintf(dump, "B,%zu,%d,%d,%d,%d,%d,%d,%d,%d,%d,%zu,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%.4f\n", i, b.anchor, b.issue_pos,
++                    b.issue_visit, b.pumped ? 1 : 0, b.target_pos, b.target_visit, b.target_layer, b.lead, b.n_experts, b.bytes,
++                    (b.cpu_us - cpu_origin_us) / 1000.0, b.issue, b.start, b.done, b.join, (int) b.join_kind, (int) b.ready,
++                    b.join >= 0 ? lookups[b.join].L : -1.0);
++        }
++        std::fflush(dump);
++    }
++}
++
++void llama_moe_clock::log() const {
++    if (!done_) {
++        return;
++    }
++    const double ntok = (double) std::max<int64_t>(1, tot.decode_tokens);
++    LLAMA_LOG_INFO("llama_moe_cache: clock: level = %d, marks = %zu of %zu%s, decode tokens = %lld, decode lookups = %lld, "
++                   "batches = %lld (joined %lld: hits %lld, reuse %lld), joined_not_ready = %lld, joined_late = %lld\n",
++            level, used, timer->capacity(), tot.full ? " (FULL: later records dropped)" : "", (long long) tot.decode_tokens,
++            (long long) tot.decode_lookups, (long long) tot.batches, (long long) tot.batches_joined, (long long) tot.hit_joins,
++            (long long) tot.reuse_syncs, (long long) tot.joined_not_ready, (long long) tot.joined_late);
++    LLAMA_LOG_INFO("llama_moe_cache: clock: stall = %.3f ms/token (wait_stall %.3f, rest %.3f), late = %.3f ms/token, "
++                   "readback = %.3f ms/token, launch_gap = %.3f ms/token, router_to_moe = %.3f ms/token, "
++                   "launch_gap_without_clock = %.3f ms/token, clock_self = %.3f ms/token, "
++                   "compute between lookups = %.4f ms, token gap = %.3f ms, issue_to_need (hits) = %.3f ms, copy = %.4f ms/batch (%.2f GB/s)\n",
++            tot.stall_ms / ntok, tot.wait_stall_ms / ntok, (tot.stall_ms - tot.wait_stall_ms) / ntok, tot.late_ms / ntok,
++            tot.readback_gpu_ms / ntok, tot.launch_gap_ms / ntok, tot.router_to_moe_ms / ntok,
++            tot.launch_gap_adj_ms / ntok, tot.self_us / 1000.0 / ntok,
++            tot.compute_n ? tot.compute_ms / tot.compute_n : 0.0, tot.token_gap_n ? tot.token_gap_ms / tot.token_gap_n : 0.0,
++            tot.hit_joins ? tot.issue_to_need_ms / tot.hit_joins : 0.0,
++            tot.copy_n ? tot.copy_ms / tot.copy_n : 0.0, tot.copy_ms > 0 ? tot.copy_bytes / (tot.copy_ms * 1e6) : 0.0);
++    {
++        std::string s;
++        char buf[96];
++        for (int k = 0; k < LLAMA_MOE_CLOCK_N_CPU; ++k) {
++            std::snprintf(buf, sizeof(buf), "%s%s %.3f", k ? ", " : "", k_cpu_names[k], tot.cpu_us[k] / 1000.0 / ntok);
++            s += buf;
++        }
++        std::snprintf(buf, sizeof(buf), ", pump %.3f (%lld calls)", tot.pump_us / 1000.0 / ntok, (long long) tot.pump_n);
++        s += buf;
++        LLAMA_LOG_INFO("llama_moe_cache: clock: cpu_ms_per_token: %s\n", s.c_str());
++    }
++    const size_t nv = vis.lookups.size();
++    auto per_tok = [&](const std::vector<double> & v) {
++        std::vector<double> o(v.size());
++        for (size_t i = 0; i < v.size(); ++i) {
++            o[i] = v[i] / ntok;
++        }
++        return o;
++    };
++    auto cpu_mean = [&](int k) {
++        std::vector<double> o(nv);
++        for (size_t i = 0; i < nv; ++i) {
++            o[i] = vis.lookups[i] ? vis.cpu_us[k][i] / 1000.0 / (double) vis.lookups[i] : 0.0;
++        }
++        return o;
++    };
++    LLAMA_LOG_INFO("llama_moe_cache: clock: stall_ms_per_token_by_visit[%zu] = %s\n", nv, join_vec(per_tok(vis.stall_ms), nullptr, 4).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: wait_stall_ms_per_token_by_visit[%zu] = %s\n", nv, join_vec(per_tok(vis.wait_stall_ms), nullptr, 4).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: late_ms_per_token_by_visit[%zu] = %s\n", nv, join_vec(per_tok(vis.late_ms), nullptr, 4).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: launch_gap_ms_per_token_by_visit[%zu] = %s\n", nv, join_vec(per_tok(vis.launch_gap_ms), nullptr, 4).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: router_to_moe_ms_by_visit[%zu] = %s\n", nv, join_vec(vis.router_to_moe_ms, &vis.lookups, 4).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: joined_by_visit[%zu] = %s\n", nv, join_int(vis.joined).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: reuse_by_visit[%zu] = %s\n", nv, join_int(vis.reuse).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: not_ready_by_visit[%zu] = %s\n", nv, join_int(vis.not_ready).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: late_by_visit[%zu] = %s\n", nv, join_int(vis.late).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: issue_to_need_ms_by_visit[%zu] = %s\n", nv, join_vec(vis.issue_to_need_ms, &vis.hit_joins, 3).c_str());
++    LLAMA_LOG_INFO("llama_moe_cache: clock: compute_ms_by_visit[%zu] = %s\n", nv, join_vec(vis.compute_ms, &vis.compute_n, 4).c_str());
++    for (int k : { 1, 2, 4, 5, 9 }) { // plan, reuse_sync, slot_map, issue, after_sync
++        LLAMA_LOG_INFO("llama_moe_cache: clock: cpu_%s_ms_by_visit[%zu] = %s\n", k_cpu_names[k], nv, join_vec(cpu_mean(k), nullptr, 4).c_str());
++    }
++}
+diff --git a/src/llama-moe-clock.h b/src/llama-moe-clock.h
+new file mode 100644
+index 0000000..c06f983
+--- /dev/null
++++ b/src/llama-moe-clock.h
+@@ -0,0 +1,205 @@
++#pragma once
++
++// LLAMA_MOE_CACHE_CLOCK (default off): a GPU- and CPU-time record of the MoE cache's lookups and prefetch uploads, to
++// measure the copy stalls and host overheads that the hit / miss counters cannot see (a hit on a prefetch whose upload
++// has not finished is counted as a hit, but the compute stream still waits for it).
++//
++// GPU marks are CUDA timing events, each recorded once on a stream; nothing is read back until the end of the run, when
++// all marks are resolved against the first one (cudaEventElapsedTime) and summed per visit. Per lookup (copy()):
++//   R  = the compute stream reaches the lookup, before the selected experts are read back: the router's output is ready
++//   L  = after the CPU synchronized the compute stream for that readback (the stream is idle, so L is also the CPU time
++//        of the lookup, and maps CPU times onto the GPU clock)
++//   go = the compute stream passes the lookup's dependencies: its waits on prefetched batches, the demand uploads of its
++//        misses and the slot map upload
++//   moe start ~ max(go, L + CPU time from the readback's return to copy()'s return): the expert kernels are queued by
++//        the scheduler only after copy() returns, so CPU work in copy() (planning, uploads, issuing prefetches) can idle
++//        the GPU even with nothing to wait for
++//   stall = go - L ; wait_stall = max(0, last done of the batches it joined - L) ; router_to_moe = moe start - R
++// CPU sections of copy() (ggml_time_us): readback (get + synchronize), plan (including the joins' event waits and
++// slot-reuse syncs), demand upload calls, slot map upload call, issuing prefetches (and, within it, event creation,
++// upload calls and event records), and the whole of copy() after the readback.
++// Per prefetch batch (one upload, one target visit): done = its upload finished on the prefetch stream (and start =
++// the stream began it, with LLAMA_MOE_CACHE_CLOCK=2), the CPU issue time, and the lookup that joined it, if any, with
++// whether its upload had finished just before the join's wait (cudaEventQuery).
++//
++// LLAMA_MOE_CACHE_CLOCK_DUMP=<path> writes every record as CSV (see finish) for a wall-clock cache simulator.
++// LLAMA_MOE_CACHE_CLOCK_MARKS=<n> (default 131072) timing events, created when the clock starts; recording stops (and
++// the log says so) when they run out.
++
++#include "ggml-backend.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "llama.h"
++
++// timing marks on streams; CUDA events in the engine, a fake in llama-shadow-cache-test
++struct LLAMA_API llama_moe_clock_timer {
++    virtual ~llama_moe_clock_timer() = default;
++    // record a new mark on the stream, -1 if none is left
++    virtual int32_t mark(ggml_backend_t stream) = 0;
++    // 1 if the mark has completed, 0 if not yet, -1 if unknown
++    virtual int     query(int32_t m) = 0;
++    // to - from in ms, once both have completed
++    virtual bool    elapsed_ms(int32_t from, int32_t to, double & ms) = 0;
++    virtual size_t  capacity() const = 0;
++};
++
++// CUDA timing events of device dev (ggml_backend_cuda_event_new_timing / _query / _elapsed_ms, ggml-cuda-clock.h);
++// nullptr if dev is not a CUDA device or the backend lacks them
++LLAMA_API std::unique_ptr<llama_moe_clock_timer> llama_moe_clock_cuda_timer(ggml_backend_dev_t dev, size_t capacity);
++
++// CPU time of the sections of one lookup's copy(), in us
++struct llama_moe_clock_cpu {
++    int64_t readback      = 0; // get the selected experts + synchronize the compute stream
++    int64_t plan          = 0; // plan(), including the joins' event waits and slot-reuse syncs
++    int64_t reuse_sync    = 0; // of which: CPU syncs on a prefetch upload whose reserved slot a demand miss takes
++    int64_t demand_upload = 0; // the demand misses' upload calls
++    int64_t slot_map      = 0; // the slot map upload call (pageable host memory)
++    int64_t issue         = 0; // issuing prefetches (issue_prefetch / issue_live_prefetch)
++    int64_t issue_event   = 0; // of which: creating / taking events
++    int64_t issue_upload  = 0; // of which: upload calls
++    int64_t issue_record  = 0; // of which: event records (and the cross-device ready wait)
++    int64_t after_sync    = 0; // copy() from the readback's return to its own return
++    int32_t issued_batches = 0;
++};
++
++static constexpr int LLAMA_MOE_CLOCK_N_CPU = 10;
++
++struct llama_moe_clock_totals {
++    int64_t decode_tokens      = 0;
++    int64_t decode_lookups     = 0;
++    int64_t batches            = 0;
++    int64_t batches_joined     = 0;
++    int64_t hit_joins          = 0; // joins of kind 0: a hit on the batch
++    int64_t reuse_syncs        = 0; // joins of kind 1 / 2: a demand miss waited for the upload into a slot it takes over
++    int64_t joined_not_ready   = 0; // upload not finished just before the join's wait (event query)
++    int64_t joined_late        = 0; // done > L of the joining lookup (GPU time)
++    double  stall_ms           = 0; // sum of go - L, decode lookups
++    double  wait_stall_ms      = 0; // sum of max(0, last joined done - L), decode lookups
++    double  readback_gpu_ms    = 0; // sum of L - R
++    double  launch_gap_ms      = 0; // sum of max(0, moe start - go): CPU-bound
++    double  router_to_moe_ms   = 0; // sum of moe start - R
++    double  compute_ms         = 0; // sum of R(next visit) - moe start within a token
++    int64_t compute_n          = 0;
++    double  token_gap_ms       = 0; // sum of R(visit 0 of the next token) - moe start(last visit)
++    int64_t token_gap_n        = 0;
++    double  issue_to_need_ms   = 0; // sum over hit joins of L(join) - GPU issue time
++    double  late_ms            = 0; // sum over joins of max(0, done - L(join))
++    double  copy_ms            = 0; // sum of done - start (LLAMA_MOE_CACHE_CLOCK=2)
++    int64_t copy_n             = 0;
++    double  copy_bytes         = 0;
++    double  cpu_us[LLAMA_MOE_CLOCK_N_CPU] = {}; // sums of the llama_moe_clock_cpu sections over decode lookups
++    double  self_us            = 0; // the clock's own marks and queries during decode lookups (in after_sync)
++    double  launch_gap_adj_ms  = 0; // launch_gap with the clock's own CPU time in copy() removed
++    double  pump_us            = 0; // issuing at the sampling hook (pump_live_prefetch)
++    int64_t pump_n             = 0;
++    bool    full               = false; // ran out of marks
++    int64_t dropped            = 0;     // records not taken after that
++};
++
++// per visit (decode lookups; index = the lookup's visit in its token)
++struct llama_moe_clock_by_visit {
++    std::vector<int64_t> lookups;
++    std::vector<double>  stall_ms;          // sum
++    std::vector<double>  wait_stall_ms;     // sum
++    std::vector<double>  launch_gap_ms;     // sum
++    std::vector<double>  router_to_moe_ms;  // sum
++    std::vector<double>  compute_ms;        // sum of R(next) - moe start
++    std::vector<int64_t> compute_n;
++    std::vector<int64_t> joined;            // batches joined at this visit (any kind)
++    std::vector<int64_t> reuse;             // of those, kinds 1 / 2
++    std::vector<int64_t> not_ready;         // of those, not finished just before the wait (event query)
++    std::vector<int64_t> late;              // of those, done > L (GPU time)
++    std::vector<double>  late_ms;           // sum of max(0, done - L)
++    std::vector<double>  issue_to_need_ms;  // sum of L - GPU issue time, over hit joins
++    std::vector<int64_t> hit_joins;         // joins of kind 0
++    std::vector<std::vector<double>> cpu_us; // [section][visit] sums
++};
++
++class LLAMA_API llama_moe_clock {
++public:
++    // level 1: R, L, go and done marks; level 2: also each batch's start
++    llama_moe_clock(std::unique_ptr<llama_moe_clock_timer> timer, int level, FILE * dump);
++    ~llama_moe_clock();
++
++    // before the readback of the selected experts (records R); returns the lookup's id, -1 if not recorded.
++    // visit: the lookup's visit within its token, -1 for multi-token ubatches
++    int32_t lookup_begin(ggml_backend_t compute, int32_t pos, int32_t visit, int32_t layer, int32_t n_tokens);
++    // after the CPU synchronized the compute stream (records L)
++    void    lookup_synced(int32_t lookup, ggml_backend_t compute, int64_t cpu_us);
++    // the lookup depends on a prefetched batch, called just before its wait: kind 0 = a hit, the compute stream waits
++    // on its upload; 1 = a demand miss takes a slot still reserved by the batch (CPU sync); 2 = a demand miss takes an
++    // expired slot of the batch (stream wait). Queries the batch's done mark now.
++    void    lookup_join(int32_t lookup, int32_t batch, int kind);
++    // after the lookup's waits, demand uploads and slot map upload are queued on the compute stream (records go)
++    void    lookup_end(int32_t lookup, ggml_backend_t compute, int32_t n_hit, int32_t n_miss, size_t miss_bytes);
++    // at copy()'s return: its CPU sections
++    void    lookup_exit(int32_t lookup, const llama_moe_clock_cpu & cpu, int64_t cpu_exit_us);
++
++    // a prefetch upload of one target visit, before its copies are queued on the copy stream; returns its id or -1.
++    // issue_pos / issue_visit: where the issuing lookup was (pumped: the sampling hook)
++    int32_t batch_begin(ggml_backend_t copy, int64_t cpu_us, int32_t target_pos, int32_t target_visit, int32_t target_layer,
++                        int32_t lead, int32_t issue_pos, int32_t issue_visit, bool pumped);
++    // after its copies are queued
++    void    batch_end(int32_t batch, ggml_backend_t copy, int32_t n_experts, size_t bytes);
++    // CPU time of one pump call at the sampling hook
++    void    add_pump(int64_t us) { tot.pump_us += (double) us; tot.pump_n++; }
++
++    // resolve every mark (all recorded work must have completed: the caller synchronizes the streams), sum per visit
++    // and write the dump; later calls do nothing
++    void    finish();
++
++    const llama_moe_clock_totals   & totals()   const { return tot; }
++    const llama_moe_clock_by_visit & by_visit() const { return vis; }
++    bool    finished() const { return done_; }
++    void    log() const;
++
++private:
++    struct lookup_rec {
++        int32_t pos, visit, layer, n_tokens;
++        int64_t cpu_us = 0, cpu_exit_us = 0;
++        int64_t self_us = 0;     // the clock's own marks / queries between L and copy()'s return
++        int32_t m_R = -1, m_L = -1, m_go = -1;
++        int32_t n_hit = 0, n_miss = 0;
++        size_t  miss_bytes = 0;
++        int32_t n_join = 0, n_join_not_ready = 0;
++        llama_moe_clock_cpu cpu;
++        double  R = 0, L = 0, go = 0, moe = 0, moe_adj = 0, wait_done = -1; // resolved
++    };
++    struct batch_rec {
++        int64_t cpu_us;
++        int32_t target_pos, target_visit, target_layer, lead, issue_pos, issue_visit;
++        bool    pumped;
++        int32_t anchor;          // the last synced lookup before the issue (CPU to GPU time), -1 if none
++        int32_t m_start = -1, m_done = -1;
++        int32_t n_experts = 0;
++        size_t  bytes = 0;
++        int32_t join = -1;       // joining lookup
++        int8_t  join_kind = -1;
++        int8_t  ready = -1;      // event query just before the join's wait
++        double  issue = 0, start = -1, done = -1; // resolved
++    };
++
++    bool    take(int n);
++    int32_t mark(ggml_backend_t stream); // timer->mark, timed into self_acc
++    int64_t self_acc = 0;
++    double  at(int32_t m, bool & ok);
++
++    std::unique_ptr<llama_moe_clock_timer> timer;
++    int     level;
++    FILE *  dump;
++    int32_t m_origin = -1;
++    int64_t cpu_origin_us = 0;
++    bool    have_cpu_origin = false;
++    int32_t last_synced = -1;
++    size_t  used = 0;
++    bool    done_ = false;
++    std::vector<lookup_rec> lookups;
++    std::vector<batch_rec>  batches;
++    llama_moe_clock_totals   tot;
++    llama_moe_clock_by_visit vis;
++};
+diff --git a/tools/shadow-cache-test/shadow-cache-test.cpp b/tools/shadow-cache-test/shadow-cache-test.cpp
+index 4966bb7..42f5b2a 100644
+--- a/tools/shadow-cache-test/shadow-cache-test.cpp
++++ b/tools/shadow-cache-test/shadow-cache-test.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-moe-cache.h"
++#include "llama-moe-clock.h"
+ #include "llama-shadow.h"
+ #include "ggml.h"
+ #include "gguf.h"
+@@ -12,6 +13,7 @@
+ #include <filesystem>
+ #include <memory>
+ #include <limits>
++#include <map>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -61,6 +63,47 @@ llama_moe_hint make_hint(uint64_t epoch, int32_t pos, int32_t visit, uint32_t ge
+     return h;
+ }
+ 
++// LLAMA_SHADOW_TABLE_PUMP (0011): the sampling hook ingests the next token's hints and issues them as if from the
++// previous token's last visit, so visit 0 gets lead 1 and visits 1-3 leads 2-4; visit 0's lookup then counts the
++// deadline as met, and nothing already issued is issued again
++bool test_pump_ingest_from_previous_token() {
++    llama_moe_hint_queue q(make_cfg(/*lead=*/4));
++    for (int32_t v = 0; v < 5; ++v) {
++        CHECK(q.submit(make_hint(1, 11, v, 1, { v, v + 8 })));
++    }
++    CHECK(q.submit(make_hint(1, 10, 6, 1, { 1 })));   // stale: passed before the pump
++    q.ingest(1, 10, 7);
++    std::vector<llama_moe_hint_queue::issued_hint> issued;
++    q.collect_to_issue(10, 7, 1500, issued);
++    CHECK(issued.size() == 4);
++    for (size_t i = 0; i < 4; ++i) {
++        CHECK(issued[i].pos == 11);
++        CHECK(issued[i].visit == (int32_t) i);
++        CHECK(issued[i].lead == i + 1);
++    }
++    auto st = q.stats();
++    CHECK(st.retired_late == 1);
++    CHECK(st.dest_seen == 0);   // ingest does no deadline accounting
++    q.drain(1, 11, 0, (int32_t) kSched8[0], 2000);
++    q.collect_to_issue(11, 0, 2000, issued);
++    CHECK(issued.size() == 1);  // only visit 4 is new; visits 1-3 were issued by the pump
++    CHECK(issued[0].visit == 4);
++    st = q.stats();
++    CHECK(st.dest_had_hint == 1);
++    CHECK(st.dest_missed_deadline == 0);
++    CHECK(st.missed_deadline_by_visit[0] == 0);
++    // a newer generation for a pumped visit is issued again (the shadow superseding a provisional table hint)
++    CHECK(q.submit(make_hint(1, 11, 2, 2, { 5, 6 })));
++    q.drain(1, 11, 1, (int32_t) kSched8[1], 2500);
++    q.collect_to_issue(11, 1, 2500, issued);
++    bool reissued = false;
++    for (const auto & it : issued) {
++        reissued |= it.visit == 2 && it.ids == std::vector<int32_t>{ 5, 6 };
++    }
++    CHECK(reissued);
++    return true;
++}
++
+ bool test_lead_window_and_retirement() {
+     llama_moe_hint_queue q(make_cfg(/*lead=*/4));
+     for (int32_t v = 0; v < 8; ++v) {
+@@ -927,6 +970,166 @@ bool test_table_sidecar(const std::string & path) {
+     return true;
+ }
+ 
++// LLAMA_MOE_CACHE_CLOCK bookkeeping (llama-moe-clock.h) on a fake timer: each stream has a time the test sets, a mark
++// takes its stream's time, and a mark has completed once the "GPU now" has reached it
++struct fake_clock_timer : llama_moe_clock_timer {
++    std::map<ggml_backend_t, double> t;
++    std::vector<double> marks;
++    double gpu_now = 0.0;
++    size_t cap;
++    explicit fake_clock_timer(size_t cap) : cap(cap) {}
++    int32_t mark(ggml_backend_t s) override {
++        if (marks.size() >= cap) {
++            return -1;
++        }
++        marks.push_back(t[s]);
++        return (int32_t) marks.size() - 1;
++    }
++    int query(int32_t m) override { return m >= 0 && (size_t) m < marks.size() ? (marks[m] <= gpu_now ? 1 : 0) : -1; }
++    bool elapsed_ms(int32_t a, int32_t b, double & ms) override {
++        if (a < 0 || b < 0 || (size_t) a >= marks.size() || (size_t) b >= marks.size()) {
++            return false;
++        }
++        ms = marks[b] - marks[a];
++        return true;
++    }
++    size_t capacity() const override { return cap; }
++};
++
++static bool near(double a, double b) { return std::fabs(a - b) < 1e-9; }
++
++bool test_clock_timeline() {
++    // two tokens of two visits: a prefetch for visit 1 that lands late, a pumped prefetch for the next token's visit 0
++    // that lands in time, one that is never used, and CPU work in copy() that delays the expert kernels
++    ggml_backend_t C = (ggml_backend_t) (uintptr_t) 1; // compute stream
++    ggml_backend_t P = (ggml_backend_t) (uintptr_t) 2; // copy stream
++    auto owned = std::make_unique<fake_clock_timer>(1024);
++    fake_clock_timer * ft = owned.get();
++    FILE * dump = std::tmpfile();
++    CHECK(dump != nullptr);
++    llama_moe_clock clk(std::move(owned), 2, dump);
++    auto cpu = [](double gpu_ms) { return (int64_t) std::llround(1000 + 1000 * gpu_ms); }; // CPU us = GPU ms + 1 ms
++    llama_moe_clock_cpu c0;
++    c0.plan = 5; c0.slot_map = 2; c0.issue = 30; c0.issue_upload = 20; c0.after_sync = 80; c0.issued_batches = 2;
++
++    // token 10, visit 0: router done at -0.01, synced at 0, deps at 0.05, copy() returns at 0.08 (CPU)
++    ft->t[C] = -0.01; const int32_t l0 = clk.lookup_begin(C, 10, 0, 0, 1);
++    ft->t[C] = 0.0;   clk.lookup_synced(l0, C, cpu(0.0));
++    ft->t[C] = 0.05;  clk.lookup_end(l0, C, 4, 0, 0);
++    ft->t[P] = 0.10;  const int32_t b0 = clk.batch_begin(P, cpu(0.06), 10, 1, 1, 1, 10, 0, false);
++    ft->t[P] = 0.90;  clk.batch_end(b0, P, 3, 3 << 20);
++    ft->t[P] = 0.90;  const int32_t b2 = clk.batch_begin(P, cpu(0.07), 10, 1, 1, 1, 10, 0, false); // never joined
++    ft->t[P] = 1.00;  clk.batch_end(b2, P, 1, 1 << 20);
++    clk.lookup_exit(l0, c0, cpu(0.08));
++
++    // visit 1: joins b0 before it lands
++    ft->t[C] = 0.49;  const int32_t l1 = clk.lookup_begin(C, 10, 1, 1, 1);
++    ft->t[C] = 0.5;   ft->gpu_now = 0.5; clk.lookup_synced(l1, C, cpu(0.5));
++    clk.lookup_join(l1, b0, 0);
++    ft->t[C] = 0.95;  clk.lookup_end(l1, C, 3, 1, 1 << 20);
++    clk.lookup_exit(l1, llama_moe_clock_cpu(), cpu(0.51));
++    // the pump at the sampling hook
++    ft->t[P] = 1.00;  const int32_t b1 = clk.batch_begin(P, cpu(0.6), 11, 0, 0, 1, 10, 1, true);
++    ft->t[P] = 1.20;  clk.batch_end(b1, P, 2, 2 << 20);
++    clk.add_pump(40);
++
++    // token 11, visit 0: b1 has landed; copy() returns after its deps (CPU-bound launch gap 0.01)
++    ft->t[C] = 1.99;  const int32_t l2 = clk.lookup_begin(C, 11, 0, 0, 1);
++    ft->t[C] = 2.0;   ft->gpu_now = 2.0; clk.lookup_synced(l2, C, cpu(2.0));
++    clk.lookup_join(l2, b1, 0);
++    clk.lookup_join(l2, b1, 0);                     // a second hit on the same batch is not a second join
++    ft->t[C] = 2.01;  clk.lookup_end(l2, C, 2, 0, 0);
++    clk.lookup_exit(l2, llama_moe_clock_cpu(), cpu(2.02));
++
++    // a prefill lookup is not a decode lookup
++    ft->t[C] = 2.99;  const int32_t l3 = clk.lookup_begin(C, -1, -1, 0, 7);
++    ft->t[C] = 3.0;   clk.lookup_synced(l3, C, cpu(3.0));
++    ft->t[C] = 3.5;   clk.lookup_end(l3, C, 0, 8, 8 << 20);
++
++    clk.finish();
++    const auto & T = clk.totals();
++    const auto & V = clk.by_visit();
++    CHECK(T.decode_tokens == 2 && T.decode_lookups == 3);
++    CHECK(T.batches == 3 && T.batches_joined == 2 && T.hit_joins == 2 && T.reuse_syncs == 0);
++    CHECK(T.joined_not_ready == 1 && T.joined_late == 1);
++    CHECK(V.lookups.size() == 2 && V.lookups[0] == 2 && V.lookups[1] == 1);
++    CHECK(near(V.stall_ms[0], 0.05 + 0.01) && near(V.stall_ms[1], 0.45));
++    CHECK(near(V.wait_stall_ms[0], 0.0) && near(V.wait_stall_ms[1], 0.4));
++    CHECK(near(V.late_ms[1], 0.4) && V.late[1] == 1 && V.not_ready[1] == 1 && V.not_ready[0] == 0);
++    // the expert kernels start at max(go, L + CPU time to copy()'s return): 0.08, 0.95, 2.02
++    CHECK(near(V.launch_gap_ms[0], 0.03 + 0.01) && near(V.launch_gap_ms[1], 0.0));
++    CHECK(near(V.router_to_moe_ms[0], 0.09 + 0.03) && near(V.router_to_moe_ms[1], 0.46));
++    CHECK(near(T.readback_gpu_ms, 0.03));
++    CHECK(V.compute_n[0] == 1 && near(V.compute_ms[0], 0.49 - 0.08) && V.compute_n[1] == 0);
++    CHECK(T.token_gap_n == 1 && near(T.token_gap_ms, 1.99 - 0.95));
++    // issue times on the GPU clock: b0 from l0 (0.06 ms), b1 from l1 (0.6 ms)
++    CHECK(near(V.issue_to_need_ms[1], 0.5 - 0.06) && near(V.issue_to_need_ms[0], 2.0 - 0.6));
++    CHECK(T.copy_n == 3 && near(T.copy_ms, 0.8 + 0.1 + 0.2));
++    CHECK(near(T.stall_ms, 0.06 + 0.45) && near(T.wait_stall_ms, 0.4));
++    // CPU sections: readback, plan, reuse_sync, demand_upload, slot_map, issue, issue_event, issue_upload, issue_record, after_sync
++    CHECK(near(T.cpu_us[1], 5) && near(T.cpu_us[4], 2) && near(T.cpu_us[5], 30) && near(T.cpu_us[7], 20) && near(T.cpu_us[9], 80));
++    CHECK(near(V.cpu_us[9][0], 80) && near(V.cpu_us[9][1], 0) && T.pump_n == 1 && near(T.pump_us, 40));
++
++    std::rewind(dump);
++    char line[1024];
++    int n_l = 0, n_b = 0, n_hdr = 0;
++    bool pumped_ok = false, late_ok = false, l0_ok = false;
++    while (std::fgets(line, sizeof(line), dump)) {
++        if (line[0] == '#') { n_hdr++; }
++        if (line[0] == 'L') {
++            n_l++;
++            int id, pos, visit, layer, ntok, nhit, nmiss, njoin, nnr, nbat;
++            long long mbytes, s[10], self_us;
++            double cpu_ms, R, L, go, moe, wd;
++            const int n = std::sscanf(line, "L,%d,%d,%d,%d,%d,%lf,%lf,%lf,%lf,%lf,%d,%d,%lld,%d,%d,%lf,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld",
++                    &id, &pos, &visit, &layer, &ntok, &cpu_ms, &R, &L, &go, &moe, &nhit, &nmiss, &mbytes, &njoin, &nnr, &wd, &nbat, &self_us,
++                    &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7], &s[8], &s[9]);
++            CHECK(n == 28);
++            if (id == l0) {
++                l0_ok = near(R, -0.01) && near(L, 0.0) && near(go, 0.05) && near(moe, 0.08) && nbat == 2 && s[1] == 5 && s[9] == 80;
++            }
++        }
++        if (line[0] == 'B') {
++            n_b++;
++            int id, anchor, ipos, ivis, pumped, tpos, tvis, tl, lead, ne, join, kind, ready;
++            long long bytes;
++            double cpu_ms, issue, start, done, need;
++            const int n = std::sscanf(line, "B,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%lf,%lf,%lf,%lf,%d,%d,%d,%lf", &id, &anchor,
++                    &ipos, &ivis, &pumped, &tpos, &tvis, &tl, &lead, &ne, &bytes, &cpu_ms, &issue, &start, &done, &join, &kind,
++                    &ready, &need);
++            CHECK(n == 19);
++            if (id == b1) {
++                pumped_ok = pumped == 1 && tpos == 11 && tvis == 0 && join == l2 && ready == 1 && near(need, 2.0) && anchor == l1;
++            }
++            if (id == b0) {
++                late_ok = ready == 0 && near(done, 0.9) && near(start, 0.1) && near(issue, 0.06) && ne == 3;
++            }
++        }
++    }
++    // the clock closes the dump (a tmpfile) when it goes out of scope
++    CHECK(n_hdr == 3 && n_l == 4 && n_b == 3 && pumped_ok && late_ok && l0_ok);
++    return true;
++}
++
++bool test_clock_full() {
++    // out of marks: later records are dropped and counted, the earlier ones still resolve
++    auto owned = std::make_unique<fake_clock_timer>(7);
++    fake_clock_timer * ft = owned.get();
++    llama_moe_clock clk(std::move(owned), 1, nullptr);
++    ggml_backend_t C = (ggml_backend_t) (uintptr_t) 1;
++    for (int v = 0; v < 4; ++v) {
++        ft->t[C] = v;
++        const int32_t l = clk.lookup_begin(C, 5, v, v, 1);
++        clk.lookup_synced(l, C, 1000 + 1000 * v);
++        ft->t[C] = v + 0.25;
++        clk.lookup_end(l, C, 1, 0, 0);
++    }
++    clk.finish();
++    CHECK(clk.totals().full && clk.totals().dropped == 2 && clk.totals().decode_lookups == 2);
++    CHECK(near(clk.totals().stall_ms, 0.5) && clk.totals().compute_n == 1 && near(clk.totals().compute_ms, 0.75));
++    return true;
++}
++
+ void run_test(const char * name, bool ok) {
+     if (ok) {
+         std::printf("[PASS] %s\n", name);
+@@ -964,6 +1167,9 @@ int main(int argc, char ** argv) {
+     llama_backend_init();
+ 
+     run_test("lead_window_and_retirement",     test_lead_window_and_retirement());
++    run_test("pump_ingest_from_prev_token",    test_pump_ingest_from_previous_token());
++    run_test("clock_timeline",                 test_clock_timeline());
++    run_test("clock_full",                     test_clock_full());
+     run_test("sparse_gaps_no_compression",     test_sparse_gaps_no_compression());
+     run_test("validation_alias_and_empty",     test_validation_alias_and_empty_hints());
+     run_test("supersede_and_passed_retire",    test_supersede_and_passed_retirement());
+-- 
+2.43.0.windows.1
+

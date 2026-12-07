@@ -1,0 +1,56 @@
+name: Benchmark result
+description: Share what ./bench.sh measured on your box (demand loading vs the Shadow-MoE shadow).
+title: "[bench] <card>, PCIe gen <N>, <RAM> GB RAM"
+labels: ["benchmark-result"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for running `./bench.sh`. We measured one RTX 4090; every other box helps.
+        Please paste the line exactly as printed: it carries the card, PCIe link, VRAM, RAM, CPU, % resident,
+        both decode times, the paired change in decode tokens/s and the logits check.
+  - type: input
+    id: card
+    attributes:
+      label: GPU
+      placeholder: "RTX 4090 24 GB"
+    validations:
+      required: true
+  - type: input
+    id: pcie
+    attributes:
+      label: PCIe generation and width
+      description: "From `nvidia-smi -q | grep -A3 'Link'`, or the line below."
+      placeholder: "gen 4 x16"
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: System RAM
+      placeholder: "128 GB DDR5"
+    validations:
+      required: true
+  - type: textarea
+    id: line
+    attributes:
+      label: The line ./bench.sh printed
+      description: "Starts with `Shadow-MoE bench |`."
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Settings you changed (if any)
+      placeholder: "RESIDENT=30, SHADOW=512, WINDOWS=hs20, THREADS=16, ..."
+  - type: input
+    id: system
+    attributes:
+      label: OS, NVIDIA driver, CUDA toolkit
+      placeholder: "Ubuntu 22.04, 595.112.07, CUDA 12.8"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: "Build problems, warnings in the log (for example a different target GGUF), surprises."

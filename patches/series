@@ -1,0 +1,16 @@
+0001-moe-cache-physical-keys.patch
+0002-moe-cache-prefetch.patch
+0004-live-shadow.patch
+0006-gptoss-shadow.patch
+0020-gptoss-moe-clock.patch
+0022-gptoss-prefetch-budget.patch
+0023-gptoss-prefetch-inflight.patch
+0024-gptoss-live-defaults.patch
+0025-gptoss-device-biases.patch
+0026-gptoss-inkling-taps-heads.patch
+0027-gptoss-anchor-mlp-heads.patch
+0028-gptoss-kv-borrow.patch
+0029-fakegpu-test-rig.patch
+0030-moe-cache-pump.patch
+0031-kvb-norm-fold.patch
+0032-rope-yarn-truncate.patch

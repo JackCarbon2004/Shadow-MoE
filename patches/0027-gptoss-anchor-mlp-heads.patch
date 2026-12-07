@@ -1,0 +1,1435 @@
+From b52ce324a62ed8e67cc1dd898503f9c44c991515 Mon Sep 17 00:00:00 2001
+From: Shadow-MoE authors <noreply@invalid>
+Date: Thu, 3 Dec 2026 14:42:18 -0800
+Subject: [PATCH] llama: gpt-oss anchor-MLP heads (E1a): heads-only mode
+ without a shadow, version-3 heads sidecar, taps in the openai-moe graph,
+ per-layer MLP + router-prior head kernel
+
+- LLAMA_SHADOW_HEADS without LLAMA_SHADOW_GGUF: heads only, nothing else loaded (shadow_controller::create_headless):
+  one visit per target layer, the taps' stores on the first GPU (rows = n_ctx), the heads hint the layers they serve as
+  generation 1; LLAMA_SHADOW_DISCARD=1 drops their hints (the cost arm). Guards only on that path; Inkling unchanged.
+- llama_shadow_heads version 3 (research repo llamacpp/convert_gptoss_heads.py): taps write [z | x] per position,
+  x = h / rms(h) (no gain, the target's eps), z = (x - mu) @ P for rNNN inputs; a head serves one anchor's layers with
+  independent per-layer MLPs on the concatenated inputs (+ their mean over the previous `context` positions) plus the
+  target's router of the layer on x_a: logit = s (W x_a + b) + V^T GELU(U in + Ub) + Vb, top-k, P = sigmoid. CPU
+  reference (gather_cpu, eval_cpu_v3), probes checked on load.
+- llama_anchor_taps::init_headless; add_extra without a shadow; the anchor dump reads the sidecars' stores.
+- openai-moe graph: taps after the tapped layers' l_out (never the last layer).
+- ggml-cuda: ggml_backend_cuda_gptoss_head (five kernels, fixed-order sums, ggml-cuda-gptoss-head.h; ggml-cuda.h untouched).
+- llama-shadow-heads: version-3 stores and CPU gather.
+
+Laptop RTX 3060, tiny gpt-oss: logits identical with heads on / off / discarded (b0d0a5a7ac711b49); CUDA = CPU exactly
+on dumps (tiny) and on trace rows (120b shapes); taps match HF layer outputs (cosine 1.000000); cache tests 18/18;
+tiny e2e all_ok.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/include/ggml-cuda-gptoss-head.h |  66 +++++
+ ggml/src/ggml-cuda/ggml-cuda.cu      |  16 ++
+ ggml/src/ggml-cuda/gptoss-head.cu    | 244 +++++++++++++++++
+ ggml/src/ggml-cuda/gptoss-head.cuh   |   9 +
+ src/llama-anchor-taps.cpp            |  19 +-
+ src/llama-anchor-taps.h              |   3 +
+ src/llama-context.cpp                | 163 ++++++++++--
+ src/llama-shadow-heads.cpp           | 374 +++++++++++++++++++++++++--
+ src/llama-shadow-heads.h             |  28 +-
+ src/models/openai-moe.cpp            |  17 ++
+ tools/shadow-heads/shadow-heads.cpp  |  38 ++-
+ 11 files changed, 931 insertions(+), 46 deletions(-)
+ create mode 100644 ggml/include/ggml-cuda-gptoss-head.h
+ create mode 100644 ggml/src/ggml-cuda/gptoss-head.cu
+ create mode 100644 ggml/src/ggml-cuda/gptoss-head.cuh
+
+diff --git a/ggml/include/ggml-cuda-gptoss-head.h b/ggml/include/ggml-cuda-gptoss-head.h
+new file mode 100644
+index 0000000..a05d38d
+--- /dev/null
++++ b/ggml/include/ggml-cuda-gptoss-head.h
+@@ -0,0 +1,66 @@
++#pragma once
++
++// gpt-oss anchor-MLP heads (src/llama-shadow-heads.h, sidecar version 3; research repo gptoss/mlp_engine_train.py, class
++// MLPs), kept out of ggml-cuda.h so that changing them does not rebuild every CUDA source. Reached through
++// ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gptoss_head") as ggml_backend_cuda_gptoss_head_t; returns
++// false (nothing queued) if the backend is not CUDA or the shape is unsupported. All pointers are device memory.
++//
++// One head serves the target layers of one anchor a. Store rows (one per target position, row_stride floats) hold
++// [z | x]: z = (x - mu) @ P (anchor_dim floats, rNNN inputs) and x = h / rms(h) (width floats). For each served layer l:
++//   in       = concat over the head's input anchors i of row(i, pos)[in_off .. in_off + in_dim)
++//              (+ the same over the mean of rows pos-1 .. pos-context that exist, zeros if none, when context > 0)
++//   hid[l]   = GELU_erf(U[l] in + Ub[l])                                   [hidden]
++//   logit[l] = s[l] * (W[l] x_a + b[l]) + V[l]^T hid[l] + Vb[l]            [n_expert], x_a = row(fire anchor, pos) x part
++//   top_k by logit (ties to the lower id), P = sigmoid(logit)
++//   out[l * (1 + 3 top_k)] = #(P > gate), then top_k ids, top_k logits (float bits), top_k P (float bits)
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <stdint.h>
++
++#ifdef  __cplusplus
++extern "C" {
++#endif
++
++#define GGML_CUDA_GPTOSS_HEAD_MAX_INPUTS 8
++
++struct ggml_cuda_gptoss_head_args {
++    int32_t        n_inputs;                                   // anchors feeding the MLP input, in input order
++    const float *  stores[GGML_CUDA_GPTOSS_HEAD_MAX_INPUTS];   // row 0 of each input anchor's store
++    const float *  fire_store;                                 // row 0 of the firing anchor's store (the prior's x_a)
++    int32_t        row_stride;                                 // floats per store row
++    int32_t        in_off;                                     // the input slice of a row
++    int32_t        in_dim;
++    int32_t        x_off;                                      // the x part of a row (width floats)
++    int32_t        width;
++    int32_t        pos;
++    int32_t        context;
++    int32_t        n_layers;
++    int32_t        hidden;
++    int32_t        n_expert;
++    int32_t        top_k;
++    int32_t        w_f16;                                      // 1: U / V / W are F16, 0: F32
++    const void *   U;                                          // [n_layers][hidden][d_in]
++    const float *  Ub;                                         // [n_layers][hidden]
++    const void *   V;                                          // [n_layers][hidden][n_expert]
++    const float *  Vb;                                         // [n_layers][n_expert]
++    const float *  s;                                          // [n_layers]
++    const void *   W;                                          // [n_layers][n_expert][width]
++    const float *  b;                                          // [n_layers][n_expert]
++    double         gate;
++    float *        scratch;   // [d_in + n_layers * hidden + n_layers * n_chunks * n_expert + n_layers * n_expert]
++    int32_t *      out;       // [n_layers * (1 + 3 top_k)]
++};
++
++// floats of scratch the head needs (n_chunks = ceil(hidden / 64))
++static inline int64_t ggml_cuda_gptoss_head_scratch(int32_t d_in, int32_t n_layers, int32_t hidden, int32_t n_expert) {
++    const int64_t n_chunks = (hidden + 63) / 64;
++    return (int64_t) d_in + (int64_t) n_layers * hidden + (int64_t) n_layers * n_chunks * n_expert + (int64_t) n_layers * n_expert;
++}
++
++typedef bool (*ggml_backend_cuda_gptoss_head_t)(ggml_backend_t backend, const struct ggml_cuda_gptoss_head_args * args);
++
++#ifdef  __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d480218..da077a5 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -76,6 +76,7 @@
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml-cuda/shadow-head.cuh"
++#include "ggml-cuda/gptoss-head.cuh"
+ #include "ggml.h"
+ 
+ #include <algorithm>
+@@ -6950,6 +6951,18 @@ static bool ggml_backend_cuda_shadow_head(ggml_backend_t backend, const ggml_cud
+     return ggml_cuda_shadow_head_launch(cuda_ctx->stream(), *args);
+ }
+ 
++// The gpt-oss anchor-MLP head (ggml-cuda-gptoss-head.h, sidecar version 3 of llama-shadow-heads.h): five small kernels
++// queued on the backend's current stream. Only callers that ask for it through ggml_backend_reg_get_proc_address(reg,
++// "ggml_backend_cuda_gptoss_head") use it.
++static bool ggml_backend_cuda_gptoss_head(ggml_backend_t backend, const ggml_cuda_gptoss_head_args * args) {
++    if (!backend || !args || !ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    ggml_cuda_set_device(cuda_ctx->device);
++    return ggml_cuda_gptoss_head_launch(cuda_ctx->stream(), *args);
++}
++
+ // An event created with cudaEventBlockingSync: ggml_backend_event_synchronize then sleeps the calling thread instead of
+ // spinning a CPU core. Only callers that ask for it through ggml_backend_reg_get_proc_address(reg,
+ // "ggml_backend_cuda_event_new_blocking") get one (the live shadow's chunk events); freed by ggml_backend_event_free.
+@@ -7162,6 +7175,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_cuda_shadow_head") == 0) {
+         return (void *)ggml_backend_cuda_shadow_head;
+     }
++    if (strcmp(name, "ggml_backend_cuda_gptoss_head") == 0) {
++        return (void *)ggml_backend_cuda_gptoss_head;
++    }
+     if (strcmp(name, "ggml_backend_cuda_event_new_timing") == 0) {
+         return (void *)ggml_backend_cuda_event_new_timing;
+     }
+diff --git a/ggml/src/ggml-cuda/gptoss-head.cu b/ggml/src/ggml-cuda/gptoss-head.cu
+new file mode 100644
+index 0000000..bf80b91
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gptoss-head.cu
+@@ -0,0 +1,244 @@
++#include "gptoss-head.cuh"
++
++// gpt-oss anchor-MLP head (src/llama-shadow-heads.h, sidecar version 3): five small kernels per head and token, queued
++// back to back on the heads' own stream; the phases meet through the global scratch, ordered by the stream. Every sum
++// runs in a fixed order (no atomics), so a launch is deterministic and its top-k matches the CPU reference.
++//   1. one block: the input row in[d_in] from the anchor stores (current row, and the mean of the context rows)
++//   2. hid = GELU_erf(U[l] in + Ub[l]) for all layers, one warp per (layer, hidden) row
++//   3. partial[l][chunk][e] = sum over 64 hidden units of the chunk of hid[l][h] V[l][h][e], a block per (layer, chunk),
++//      a thread per expert (V rows read coalesced)
++//   4. logit[l][e] = s[l] (W[l][e] . x_a + b[l][e]) + Vb[l][e] + the chunk partials in order, one warp per (l, e)
++//   5. one block: top-k per layer (a warp per layer, ties to the lower id), sigmoid, the P > gate count
++
++static constexpr int GH_THREADS = 256;
++static constexpr int GH_WARPS   = GH_THREADS / WARP_SIZE;
++static constexpr int GH_MAX_K   = 32;
++static constexpr int GH_CHUNK   = 64;
++static constexpr size_t GH_SMEM_MAX = 48 * 1024;
++static constexpr size_t GH_STATIC_SMEM = 2 * sizeof(float) * GH_WARPS * GH_MAX_K;
++
++template <typename T> struct gh_row;
++
++template <> struct gh_row<half> {
++    // dot(row[0 .. n), x) over the warp, n even
++    static __device__ __forceinline__ float dot(const void * w, int64_t row, int n, const float * x, int lane) {
++        const half2 * r = (const half2 *) w + row * (n / 2);
++        float acc = 0.0f;
++        for (int j = lane; j < n / 2; j += WARP_SIZE) {
++            const float2 f = __half22float2(r[j]);
++            acc += f.x * x[2 * j] + f.y * x[2 * j + 1];
++        }
++        return warp_reduce_sum(acc);
++    }
++    static __device__ __forceinline__ float at(const void * w, int64_t i) {
++        return __half2float(((const half *) w)[i]);
++    }
++};
++
++template <> struct gh_row<float> {
++    static __device__ __forceinline__ float dot(const void * w, int64_t row, int n, const float * x, int lane) {
++        const float * r = (const float *) w + row * n;
++        float acc = 0.0f;
++        for (int j = lane; j < n; j += WARP_SIZE) {
++            acc += r[j] * x[j];
++        }
++        return warp_reduce_sum(acc);
++    }
++    static __device__ __forceinline__ float at(const void * w, int64_t i) {
++        return ((const float *) w)[i];
++    }
++};
++
++static __device__ __forceinline__ int gh_d_cur(const ggml_cuda_gptoss_head_args & a) {
++    return a.n_inputs * a.in_dim;
++}
++
++static __device__ __forceinline__ int gh_d_in(const ggml_cuda_gptoss_head_args & a) {
++    return gh_d_cur(a) * (a.context > 0 ? 2 : 1);
++}
++
++static __global__ void __launch_bounds__(GH_THREADS) gptoss_head_gather(const ggml_cuda_gptoss_head_args a) {
++    float * x = a.scratch;
++    const int d_cur = gh_d_cur(a);
++    const int n_ctx = min(a.context, a.pos);   // the context rows that exist (pos - 1 .. pos - context >= 0)
++    for (int i = threadIdx.x; i < d_cur; i += GH_THREADS) {
++        const int ia = i / a.in_dim, c = i - ia * a.in_dim;
++        const float * st = a.stores[ia] + a.in_off + c;
++        x[i] = st[(int64_t) a.pos * a.row_stride];
++        if (a.context > 0) {
++            float acc = 0.0f;
++            for (int s = 1; s <= n_ctx; ++s) {
++                acc += st[(int64_t) (a.pos - s) * a.row_stride];
++            }
++            x[d_cur + i] = n_ctx > 0 ? acc / (float) n_ctx : 0.0f;
++        }
++    }
++}
++
++template <typename T>
++static __global__ void __launch_bounds__(GH_THREADS) gptoss_head_hidden(const ggml_cuda_gptoss_head_args a) {
++    extern __shared__ float x[];
++    const int tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
++    const int d_in = gh_d_in(a);
++    for (int i = tid; i < d_in; i += GH_THREADS) {
++        x[i] = a.scratch[i];
++    }
++    __syncthreads();
++    const int r = blockIdx.x * GH_WARPS + warp;   // l * hidden + h
++    if (r < a.n_layers * a.hidden) {
++        const float v = gh_row<T>::dot(a.U, r, d_in, x, lane) + a.Ub[r];
++        if (lane == 0) {
++            a.scratch[d_in + r] = 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f));
++        }
++    }
++}
++
++template <typename T>
++static __global__ void gptoss_head_partial(const ggml_cuda_gptoss_head_args a) {
++    __shared__ float hid[GH_CHUNK];
++    const int l = blockIdx.x, c = blockIdx.y, e = threadIdx.x;
++    const int d_in = gh_d_in(a);
++    const int h0 = c * GH_CHUNK, nh = min(GH_CHUNK, a.hidden - h0);
++    const float * hs = a.scratch + d_in + (int64_t) l * a.hidden + h0;
++    for (int i = threadIdx.x; i < nh; i += blockDim.x) {
++        hid[i] = hs[i];
++    }
++    __syncthreads();
++    if (e < a.n_expert) {
++        float acc = 0.0f;
++        const int64_t base = ((int64_t) l * a.hidden + h0) * a.n_expert + e;
++        for (int h = 0; h < nh; ++h) {
++            acc += hid[h] * gh_row<T>::at(a.V, base + (int64_t) h * a.n_expert);
++        }
++        const int n_chunks = (a.hidden + GH_CHUNK - 1) / GH_CHUNK;
++        a.scratch[d_in + (int64_t) a.n_layers * a.hidden + ((int64_t) l * n_chunks + c) * a.n_expert + e] = acc;
++    }
++}
++
++template <typename T>
++static __global__ void __launch_bounds__(GH_THREADS) gptoss_head_logits(const ggml_cuda_gptoss_head_args a) {
++    extern __shared__ float xa[];
++    const int tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
++    const float * src = a.fire_store + (int64_t) a.pos * a.row_stride + a.x_off;
++    for (int i = tid; i < a.width; i += GH_THREADS) {
++        xa[i] = src[i];
++    }
++    __syncthreads();
++    const int r = blockIdx.x * GH_WARPS + warp;   // l * n_expert + e
++    if (r < a.n_layers * a.n_expert) {
++        const int l = r / a.n_expert, e = r - l * a.n_expert;
++        const float prior = gh_row<T>::dot(a.W, r, a.width, xa, lane) + a.b[r];
++        if (lane == 0) {
++            const int d_in = gh_d_in(a);
++            const int n_chunks = (a.hidden + GH_CHUNK - 1) / GH_CHUNK;
++            const float * part = a.scratch + d_in + (int64_t) a.n_layers * a.hidden + (int64_t) l * n_chunks * a.n_expert + e;
++            float mlp = a.Vb[r];
++            for (int c = 0; c < n_chunks; ++c) {
++                mlp += part[(int64_t) c * a.n_expert];
++            }
++            a.scratch[d_in + (int64_t) a.n_layers * a.hidden + (int64_t) a.n_layers * n_chunks * a.n_expert + r] =
++                a.s[l] * prior + mlp;
++        }
++    }
++}
++
++static __global__ void __launch_bounds__(GH_THREADS) gptoss_head_select(const ggml_cuda_gptoss_head_args a) {
++    extern __shared__ float lg[];
++    __shared__ float s_val[GH_WARPS][GH_MAX_K];
++    __shared__ int   s_id [GH_WARPS][GH_MAX_K];
++    const int tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
++    const int n_out = a.n_layers * a.n_expert;
++    const int n_chunks = (a.hidden + GH_CHUNK - 1) / GH_CHUNK;
++    const float * logits = a.scratch + gh_d_in(a) + (int64_t) a.n_layers * a.hidden + (int64_t) a.n_layers * n_chunks * a.n_expert;
++    for (int i = tid; i < n_out; i += GH_THREADS) {
++        lg[i] = logits[i];
++    }
++    __syncthreads();
++    const int stride = 1 + 3 * a.top_k;
++    for (int v = warp; v < a.n_layers; v += GH_WARPS) {
++        float * l = lg + v * a.n_expert;
++        for (int t = 0; t < a.top_k; ++t) {
++            float best = -INFINITY;
++            int   bi   = a.n_expert;
++            for (int j = lane; j < a.n_expert; j += WARP_SIZE) {
++                // a picked expert is masked with NaN, which compares false with everything
++                if (l[j] > best || (l[j] == best && j < bi)) {
++                    best = l[j];
++                    bi   = j;
++                }
++            }
++#pragma unroll
++            for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
++                const float ob = __shfl_xor_sync(0xffffffff, best, off);
++                const int   oi = __shfl_xor_sync(0xffffffff, bi,   off);
++                if (ob > best || (ob == best && oi < bi)) {
++                    best = ob;
++                    bi   = oi;
++                }
++            }
++            if (lane == 0) {
++                s_val[warp][t] = best;
++                s_id [warp][t] = bi;
++                if (bi < a.n_expert) {
++                    l[bi] = NAN;
++                }
++            }
++            __syncwarp();
++        }
++        int32_t * o = a.out + (int64_t) v * stride;
++        bool keep = false;
++        if (lane < a.top_k) {
++            const float lv = s_val[warp][lane];
++            const float p  = 1.0f / (1.0f + expf(-lv));
++            keep = (double) p > a.gate;
++            o[1 + lane]               = s_id[warp][lane];
++            o[1 + a.top_k + lane]     = __float_as_int(lv);
++            o[1 + 2 * a.top_k + lane] = __float_as_int(p);
++        }
++        const unsigned kept = __ballot_sync(0xffffffff, keep);
++        if (lane == 0) {
++            o[0] = __popc(kept);
++        }
++    }
++}
++
++bool ggml_cuda_gptoss_head_supported(const ggml_cuda_gptoss_head_args & a) {
++    const int64_t d_cur = (int64_t) a.n_inputs * a.in_dim;
++    const int64_t d_in  = d_cur * (a.context > 0 ? 2 : 1);
++    return a.n_inputs >= 1 && a.n_inputs <= GGML_CUDA_GPTOSS_HEAD_MAX_INPUTS && a.in_dim >= 1 && d_in % 2 == 0 &&
++           a.width >= 2 && a.width % 2 == 0 && a.hidden >= 1 && a.n_layers >= 1 && a.context >= 0 &&
++           a.top_k >= 1 && a.top_k <= GH_MAX_K && a.n_expert >= a.top_k && a.n_expert <= GH_THREADS &&
++           a.pos >= 0 && a.row_stride >= a.in_off + a.in_dim && a.row_stride >= a.x_off + a.width &&
++           sizeof(float) * (size_t) d_in <= GH_SMEM_MAX && sizeof(float) * (size_t) a.width <= GH_SMEM_MAX &&
++           sizeof(float) * (size_t) a.n_layers * a.n_expert + GH_STATIC_SMEM <= GH_SMEM_MAX;
++}
++
++bool ggml_cuda_gptoss_head_launch(cudaStream_t stream, const ggml_cuda_gptoss_head_args & a) {
++    if (!ggml_cuda_gptoss_head_supported(a) || !a.scratch || !a.out || !a.fire_store) {
++        return false;
++    }
++    for (int i = 0; i < a.n_inputs; ++i) {
++        if (!a.stores[i]) {
++            return false;
++        }
++    }
++    const int d_in = (int) ((int64_t) a.n_inputs * a.in_dim * (a.context > 0 ? 2 : 1));
++    const int n_chunks = (a.hidden + GH_CHUNK - 1) / GH_CHUNK;
++    const int n_out = a.n_layers * a.n_expert;
++    const dim3 g2((a.n_layers * a.hidden + GH_WARPS - 1) / GH_WARPS), g3(a.n_layers, n_chunks),
++               g4((n_out + GH_WARPS - 1) / GH_WARPS);
++    const int t3 = ((a.n_expert + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
++    gptoss_head_gather<<<1, GH_THREADS, 0, stream>>>(a);
++    if (a.w_f16) {
++        gptoss_head_hidden <half><<<g2, GH_THREADS, sizeof(float) * d_in, stream>>>(a);
++        gptoss_head_partial<half><<<g3, t3, 0, stream>>>(a);
++        gptoss_head_logits <half><<<g4, GH_THREADS, sizeof(float) * a.width, stream>>>(a);
++    } else {
++        gptoss_head_hidden <float><<<g2, GH_THREADS, sizeof(float) * d_in, stream>>>(a);
++        gptoss_head_partial<float><<<g3, t3, 0, stream>>>(a);
++        gptoss_head_logits <float><<<g4, GH_THREADS, sizeof(float) * a.width, stream>>>(a);
++    }
++    gptoss_head_select<<<1, GH_THREADS, sizeof(float) * n_out, stream>>>(a);
++    const cudaError_t err = cudaGetLastError();   // consumes a launch error so it does not stick to later calls
++    return err == cudaSuccess;
++}
+diff --git a/ggml/src/ggml-cuda/gptoss-head.cuh b/ggml/src/ggml-cuda/gptoss-head.cuh
+new file mode 100644
+index 0000000..a5c5de2
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gptoss-head.cuh
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include "common.cuh"
++#include "ggml-cuda-gptoss-head.h"
++
++// gpt-oss anchor-MLP head (ggml-cuda-gptoss-head.h, ggml_cuda_gptoss_head_args): five small kernels.
++// Returns false without queuing anything if the shape is unsupported.
++bool ggml_cuda_gptoss_head_supported(const ggml_cuda_gptoss_head_args & args);
++bool ggml_cuda_gptoss_head_launch(cudaStream_t stream, const ggml_cuda_gptoss_head_args & args);
+diff --git a/src/llama-anchor-taps.cpp b/src/llama-anchor-taps.cpp
+index d44f079..26c1286 100644
+--- a/src/llama-anchor-taps.cpp
++++ b/src/llama-anchor-taps.cpp
+@@ -47,6 +47,19 @@ bool llama_anchor_taps::init(llama_shadow * sh, uint32_t n_target_visits) {
+     return true;
+ }
+ 
++bool llama_anchor_taps::init_headless(ggml_backend_dev_t device, uint32_t n_rows, uint32_t n_target_visits) {
++    shadow = nullptr;
++    if (!device || ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU || n_rows == 0) {
++        LLAMA_LOG_WARN("%s: anchor taps need a GPU device (device events) and a store of at least one row\n", __func__);
++        return false;
++    }
++    dev      = device;
++    n_shadow = 0;
++    rows     = n_rows;
++    this->n_target_visits = n_target_visits;
++    return true;
++}
++
+ llama_anchor_taps::~llama_anchor_taps() {
+     for (ggml_backend_event_t ev : events) {
+         ggml_backend_event_free(ev);
+@@ -67,11 +80,15 @@ bool llama_anchor_taps::add_extra(int32_t j, int32_t visit, const llama_shadow_h
+         LLAMA_LOG_WARN("%s: anchor %d taps visit %d outside the target's %u visits\n", __func__, j, visit, n_target_visits);
+         return false;
+     }
+-    if (t.width != shadow->anchor_width() || t.store->ne[0] != shadow->anchor_dim() || t.store->ne[1] < (int64_t) rows) {
++    if (shadow && (t.width != shadow->anchor_width() || t.store->ne[0] != shadow->anchor_dim() || t.store->ne[1] < (int64_t) rows)) {
+         LLAMA_LOG_WARN("%s: anchor %d: width %d / dim %lld / rows %lld do not match the shadow's %d / %d / %u\n", __func__, j,
+                 t.width, (long long) t.store->ne[0], (long long) t.store->ne[1], shadow->anchor_width(), shadow->anchor_dim(), rows);
+         return false;
+     }
++    if (!shadow && t.store->ne[1] < (int64_t) rows) {
++        LLAMA_LOG_WARN("%s: anchor %d: the store holds %lld rows, the taps need %u\n", __func__, j, (long long) t.store->ne[1], rows);
++        return false;
++    }
+     ggml_backend_buffer_t sb = t.store->buffer;
+     if (!sb || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(sb)) != dev) {
+         LLAMA_LOG_WARN("%s: anchor %d: the store is not on the shadow's device\n", __func__, j);
+diff --git a/src/llama-anchor-taps.h b/src/llama-anchor-taps.h
+index 07679b1..3b2e54f 100644
+--- a/src/llama-anchor-taps.h
++++ b/src/llama-anchor-taps.h
+@@ -35,6 +35,9 @@ struct llama_anchor_taps : public llama_shadow_anchor_source {
+     uint32_t             n_target_visits = 0;
+ 
+     bool init(llama_shadow * shadow, uint32_t n_target_visits);
++    // heads without a shadow (sidecar version 3, gpt-oss): no shadow anchors; every anchor is a sidecar's (add_extra),
++    // stores of `rows` positions on `device`
++    bool init_headless(ggml_backend_dev_t device, uint32_t rows, uint32_t n_target_visits);
+ 
+     // 0021: an anchor the shadow does not read (A3 / B3 for UA-288), declared by a heads sidecar (version 2) that owns
+     // its projection and store (llama_shadow_heads::init_taps): anchor index j must be n_anchors() (no gaps), its tap
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8d32722..dccca70 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -119,6 +119,20 @@ struct llama_context::shadow_controller {
+     // heads are the only predictor (the anchor-MLP chain without a transformer). LLAMA_SHADOW_HINT_VISITS=4-5,...:
+     // the shadow's own hints go out only at these visits (the heads' hints are not affected).
+     bool                    skip_eval    = false;
++    // heads only, no shadow loaded (LLAMA_SHADOW_HEADS with version-3 sidecars and no LLAMA_SHADOW_GGUF; gpt-oss anchor
++    // MLPs): one visit per target layer, the taps' own device and stores
++    bool                    headless     = false;
++    std::vector<uint32_t>   headless_sched;     // target slot of each visit (identity over the target's layers)
++    ggml_backend_dev_t      headless_dev = nullptr;
++    int32_t                 headless_n_expert = 0;
++    int32_t                 headless_width    = 0;
++    int32_t n_visits_all() const { return shadow ? shadow->n_visits() : (int32_t) headless_sched.size(); }
++    const std::vector<uint32_t> & sched_slots() const { return shadow ? shadow->schedule_target_slot() : headless_sched; }
++    int32_t n_anchor_shadow() const { return shadow ? shadow->n_anchor() : 0; }
++    // positions the controller can follow: the shadow's context (or its anchor store when sliding), else the taps' store
++    uint32_t pos_limit() const {
++        return shadow ? (slide_w > 0 ? shadow->anchor_rows() : shadow->n_ctx_train()) : (taps ? taps->rows : 0u);
++    }
+     std::vector<uint8_t>    hint_visits;        // [n_visits] when set: the shadow may hint this visit
+     size_t                  skipped_jobs = 0;
+     ggml_backend_t          head_backend = nullptr;
+@@ -197,12 +211,108 @@ struct llama_context::shadow_controller {
+     mutable bool stats_logged = false;
+     bool         initialized  = false;   // try_create finished (the destructor of an aborted one logs no stats)
+ 
++    // LLAMA_SHADOW_HEADS without LLAMA_SHADOW_GGUF: heads only, nothing else loaded (sidecar version 3, gpt-oss anchor
++    // MLPs). The target's taps feed the heads' stores; the heads hint the target layers they serve as generation 1.
++    // LLAMA_SHADOW_DISCARD=1 runs them and drops their hints (the cost arm).
++    static std::unique_ptr<shadow_controller> create_headless(
++            const llama_model & target_model,
++            const llama_cparams & cparams,
++            llama_moe_cache * moe_cache,
++            const char * heads_list) {
++        auto env_bool = [](const char * name, bool def) {
++            const char * v = getenv(name);
++            return (v && *v) ? (std::atoi(v) != 0) : def;
++        };
++        auto env_int = [](const char * name, int def) {
++            const char * v = getenv(name);
++            return (v && *v) ? std::atoi(v) : def;
++        };
++        try {
++            auto ctrl = std::make_unique<shadow_controller>();
++            ctrl->cache         = moe_cache;
++            ctrl->gguf_path     = "(none: heads only)";
++            ctrl->headless      = true;
++            ctrl->skip_eval     = true;
++            ctrl->sync_mode     = false;
++            ctrl->discard_hints = env_bool("LLAMA_SHADOW_DISCARD", false);
++            const auto & thp = target_model.hparams;
++            const int32_t n_layer = (int32_t) thp.n_layer();
++            for (int32_t il = 0; il < n_layer; ++il) {
++                ctrl->headless_sched.push_back((uint32_t) il);
++            }
++            ctrl->headless_n_expert = (int32_t) thp.n_expert;
++            ctrl->headless_width    = (int32_t) thp.n_embd;
++            ggml_backend_dev_t dev = nullptr;
++            for (size_t i = 0; i < ggml_backend_dev_count() && !dev; ++i) {
++                ggml_backend_dev_t d = ggml_backend_dev_get(i);
++                if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
++                    dev = d;
++                }
++            }
++            if (!dev || target_model.dev_layer(0) != dev) {
++                throw std::runtime_error("heads only: the target's layers must be on the first GPU");
++            }
++            ctrl->headless_dev = dev;
++            ctrl->taps = std::make_unique<llama_anchor_taps>();
++            ctrl->taps->timeout_us = (int64_t) std::max(1, env_int("LLAMA_SHADOW_ANCHOR_TIMEOUT_MS", 2000)) * 1000;
++            if (!ctrl->taps->init_headless(dev, cparams.n_ctx, (uint32_t) n_layer)) {
++                throw std::runtime_error("anchor taps could not be set up");
++            }
++            ctrl->taps->set_active_epoch(ctrl->epoch);
++            if (const char * dump = getenv("LLAMA_SHADOW_ANCHOR_DUMP"); dump && *dump) {
++                ctrl->anchor_dump_path = dump;
++            }
++            ctrl->setup_heads(heads_list, false);
++            if (ctrl->heads.empty()) {
++                LLAMA_LOG_INFO("llama_shadow: heads only with taps-only sidecars: taps run, nothing hints\n");
++            }
++            for (int32_t il = 0; il < n_layer; ++il) {
++                if (ctrl->head_visit[il] && !moe_cache->is_layer_cached(il)) {
++                    throw std::runtime_error(format("heads hint layer %d, which llama_moe_cache does not cache", il));
++                }
++            }
++            llama_moe_hint_queue_config qcfg;
++            qcfg.schedule_target_slot = ctrl->headless_sched;
++            qcfg.n_expert             = (int32_t) thp.n_expert;
++            qcfg.n_expert_used        = (int32_t) thp.n_expert_used_max();
++            qcfg.capacity             = (size_t) std::max(64, env_int("LLAMA_SHADOW_QUEUE_CAP", 1024));
++            qcfg.lead                 = 0;   // inherit LLAMA_MOE_CACHE_LEAD (default 1)
++            qcfg.gate                 = 0.0f;
++            qcfg.discard_hints        = ctrl->discard_hints;
++            qcfg.initial_epoch        = ctrl->epoch;
++            if (!moe_cache->init_live_prefetch(qcfg)) {
++                throw std::runtime_error("llama_moe_cache::init_live_prefetch failed");
++            }
++            size_t head_bytes = 0;
++            for (const auto & set : ctrl->head_sets) {
++                for (const auto & h : set->heads) {
++                    for (const ggml_tensor * t : { h.U, h.Ub, h.V, h.Vb, h.s, h.W, h.b }) {
++                        head_bytes += t ? ggml_nbytes(t) : 0;
++                    }
++                }
++            }
++            LLAMA_LOG_INFO("llama_shadow: enabled heads only (no shadow loaded; heads = %zu, taps = %d, discard = %d, store rows = %u, head weights = %.2f MiB)\n",
++                    ctrl->heads.size(), ctrl->taps->n_anchors(), ctrl->discard_hints ? 1 : 0, ctrl->taps->rows,
++                    head_bytes / (1024.0 * 1024.0));
++            if (!ctrl->heads.empty()) {
++                ctrl->head_worker = std::thread([c = ctrl.get()]() { c->head_loop(); });
++            }
++            ctrl->initialized = true;
++            return ctrl;
++        } catch (const std::exception & err) {
++            LLAMA_LOG_WARN("llama_shadow: heads only disabled (%s); continuing with demand decode\n", err.what());
++            return nullptr;
++        }
++    }
++
+     static std::unique_ptr<shadow_controller> try_create(
+             const llama_model & target_model,
+             const llama_cparams & cparams,
+             llama_moe_cache * moe_cache) {
+         const char * path = getenv("LLAMA_SHADOW_GGUF");
+-        if (!path || !*path) {
++        const char * heads_only = getenv("LLAMA_SHADOW_HEADS");
++        const bool headless = (!path || !*path) && heads_only && *heads_only;
++        if ((!path || !*path) && !headless) {
+             return nullptr;
+         }
+         if (target_model.no_alloc() || target_model.hparams.vocab_only) {
+@@ -234,6 +344,10 @@ struct llama_context::shadow_controller {
+             return (v && *v) ? std::strtof(v, nullptr) : def;
+         };
+ 
++        if (headless) {
++            return create_headless(target_model, cparams, moe_cache, heads_only);
++        }
++
+         try {
+             auto ctrl = std::make_unique<shadow_controller>();
+             ctrl->cache         = moe_cache;
+@@ -597,17 +711,19 @@ struct llama_context::shadow_controller {
+ 
+     // .npy [rows, n_anchor, anchor_dim] float32 of the store's first next_pos rows (the positions decoded so far)
+     void dump_anchors() const {
+-        if (!shadow || !shadow->reads_anchors() || next_pos <= 0) {
++        const bool own_taps = !shadow && taps && taps->n_anchors() > 0;   // heads only: the sidecars' stores
++        if ((!own_taps && (!shadow || !shadow->reads_anchors())) || next_pos <= 0) {
+             LLAMA_LOG_WARN("llama_shadow: LLAMA_SHADOW_ANCHOR_DUMP: nothing to dump\n");
+             return;
+         }
+-        const int32_t n = std::min<int32_t>(next_pos, (int32_t) shadow->anchor_rows());
+-        // the shadow's anchors, then the sidecars' extra taps (0021), in store index order
+-        const int32_t na = taps ? taps->n_anchors() : shadow->n_anchor(), r = shadow->anchor_dim();
++        const int32_t n = std::min<int32_t>(next_pos, (int32_t) (shadow ? shadow->anchor_rows() : taps->rows));
++        // the shadow's anchors, then the sidecars' extra taps (0021), in store index order (heads only: store rows)
++        const int32_t na = taps ? taps->n_anchors() : shadow->n_anchor();
++        const int32_t r  = shadow ? shadow->anchor_dim() : (int32_t) taps->store(0)->ne[0];
+         std::vector<float> z((size_t) n * r), out((size_t) n * na * r);
+         for (int32_t j = 0; j < na; ++j) {
+             bool ok = false;
+-            if (j < shadow->n_anchor()) {
++            if (shadow && j < shadow->n_anchor()) {
+                 ok = shadow->get_anchors(j, 0, n, z.data());
+             } else if (ggml_tensor * st = taps->store(j); st && (int64_t) n <= st->ne[1]) {
+                 ggml_backend_tensor_get(st, z.data(), 0, (size_t) n * st->nb[1]);
+@@ -845,12 +961,12 @@ struct llama_context::shadow_controller {
+             hook_overhead_us += ggml_time_us() - t0;
+             return;
+         }
+-        if (pos < 0 || (uint32_t) pos >= (slide_w > 0 ? shadow->anchor_rows() : shadow->n_ctx_train())) {
++        if (pos < 0 || (uint32_t) pos >= pos_limit()) {
+             disable(slide_w > 0 ? "sampled position exceeds the anchor store" : "sampled position exceeds shadow context window");
+             hook_overhead_us += ggml_time_us() - t0;
+             return;
+         }
+-        if (token < 0 || (uint32_t) token >= shadow->n_vocab()) {
++        if (token < 0 || (shadow && (uint32_t) token >= shadow->n_vocab())) {
+             disable("sampled token out of shadow vocabulary");
+             hook_overhead_us += ggml_time_us() - t0;
+             return;
+@@ -1003,7 +1119,7 @@ struct llama_context::shadow_controller {
+             } else {
+                 const llama_pos pos0 = ubatch.pos[0];
+                 const llama_pos pos_end = pos0 + (llama_pos) ubatch.n_tokens;
+-                const llama_pos limit = slide_w > 0 ? (llama_pos) shadow->anchor_rows() : (llama_pos) shadow->n_ctx_train();
++                const llama_pos limit = (llama_pos) pos_limit();
+                 if (pos_end > limit) {
+                     disable(slide_w > 0 ? "decode position exceeds the anchor store" : "decode position exceeds shadow context window");
+                 } else if (ubatch.n_tokens == 1 && has_prefetched_token) {
+@@ -1255,8 +1371,8 @@ struct llama_context::shadow_controller {
+         if (!taps) {
+             throw std::runtime_error("LLAMA_SHADOW_HEADS needs anchor taps (a re-anchored shadow and LLAMA_SHADOW_ANCHORS=1)");
+         }
+-        ggml_backend_dev_t hdev = ggml_backend_get_device(shadow->compute_backend());
+-        head_visit.assign(shadow->n_visits(), 0);
++        ggml_backend_dev_t hdev = shadow ? ggml_backend_get_device(shadow->compute_backend()) : headless_dev;
++        head_visit.assign(n_visits_all(), 0);
+         std::vector<std::unique_ptr<llama_shadow_heads>> loaded;
+         size_t p = 0;
+         while (p <= list.size()) {
+@@ -1270,7 +1386,14 @@ struct llama_context::shadow_controller {
+                 continue;
+             }
+             auto set = llama_shadow_heads::load(path);
+-            if (set->n_expert != shadow->n_expert() || set->top_k != shadow->n_expert_used() ||
++            if (!shadow) {
++                if (set->version != 3 || set->n_expert != headless_n_expert || set->width != headless_width) {
++                    throw std::runtime_error(format("heads %s: heads only needs a version-3 sidecar with n_expert %d and width %d (it has version %d, %d, %d)",
++                            path.c_str(), headless_n_expert, headless_width, set->version, set->n_expert, set->width));
++                }
++            } else if (set->version == 3) {
++                throw std::runtime_error("heads " + path + ": a version-3 (gpt-oss) sidecar runs without a shadow (unset LLAMA_SHADOW_GGUF)");
++            } else if (set->n_expert != shadow->n_expert() || set->top_k != shadow->n_expert_used() ||
+                     set->anchor_dim != shadow->anchor_dim()) {
+                 throw std::runtime_error(format("heads %s: n_expert %d, top_k %d, anchor_dim %d do not match the shadow's %d, %d, %d",
+                         path.c_str(), set->n_expert, set->top_k, set->anchor_dim, shadow->n_expert(),
+@@ -1295,7 +1418,7 @@ struct llama_context::shadow_controller {
+                 const auto & set = head_sets[i];
+                 for (int32_t t = 0; t < (int32_t) set->taps.size(); ++t) {
+                     const auto & tp = set->taps[t];
+-                    if (tp.anchor < shadow->n_anchor()) {
++                    if (tp.anchor < n_anchor_shadow()) {
+                         LLAMA_LOG_INFO("llama_shadow: %s declares a tap of %s, which the shadow taps itself: the shadow's is used\n",
+                                 set->path.c_str(), tp.name.c_str());
+                         continue;
+@@ -1314,7 +1437,7 @@ struct llama_context::shadow_controller {
+                     throw std::runtime_error(format("heads: tap of anchor %d leaves a gap after the %d tapped anchors", j, taps->n_anchors()));
+                 }
+                 const auto & tp = src.first->taps[src.second];
+-                const int32_t expect = shadow->anchor_tap_visit(j);
++                const int32_t expect = shadow ? shadow->anchor_tap_visit(j) : tp.visit;   // heads only: the sidecar's layer
+                 if (tp.visit != expect) {
+                     throw std::runtime_error(format("heads %s: tap %s is declared at visit %d, the target's layout puts anchor %d at visit %d",
+                             src.first->path.c_str(), tp.name.c_str(), tp.visit, j, expect));
+@@ -1337,7 +1460,7 @@ struct llama_context::shadow_controller {
+                 for (int32_t a : hd.input_anchor) {
+                     if (a >= taps->n_anchors()) {
+                         throw std::runtime_error(format("head %s reads anchor %d, the target taps %d (the shadow %d, sidecars %d)",
+-                                hd.name.c_str(), a, taps->n_anchors(), shadow->n_anchor(), taps->n_anchors() - shadow->n_anchor()));
++                                hd.name.c_str(), a, taps->n_anchors(), n_anchor_shadow(), taps->n_anchors() - n_anchor_shadow()));
+                     }
+                 }
+                 if (hd.fire_anchor >= taps->n_anchors()) {
+@@ -1349,7 +1472,7 @@ struct llama_context::shadow_controller {
+                 r.fire_anchor = hd.fire_anchor;
+                 r.fire_visit  = taps->visits[hd.fire_anchor];
+                 for (int32_t v : hd.visits) {
+-                    if (v <= r.fire_visit || v >= shadow->n_visits() || visit_mark[v]) {
++                    if (v <= r.fire_visit || v >= n_visits_all() || visit_mark[v]) {
+                         throw std::runtime_error(format("head %s: visit %d is not after its firing visit %d, out of range, or hinted twice",
+                                 hd.name.c_str(), v, r.fire_visit));
+                     }
+@@ -1361,9 +1484,9 @@ struct llama_context::shadow_controller {
+             head_visit = std::move(visit_mark);
+         }
+         if (heads.empty()) {
+-            if (taps->n_anchors() > shadow->n_anchor()) {
++            if (taps->n_anchors() > n_anchor_shadow()) {
+                 LLAMA_LOG_INFO("llama_shadow: heads = 0 (taps-only sidecars: %d extra taps, no head thread)\n",
+-                        taps->n_anchors() - shadow->n_anchor());
++                        taps->n_anchors() - n_anchor_shadow());
+                 return;
+             }
+             throw std::runtime_error("LLAMA_SHADOW_HEADS names no heads");
+@@ -1380,7 +1503,7 @@ struct llama_context::shadow_controller {
+                 throw std::runtime_error(std::string("cannot open LLAMA_SHADOW_HEADS_DUMP ") + dump);
+             }
+             // SHH1, int32 top-k; then per head eval and visit: int32 pos, visit, k IDs, k sigmoid scores, k calibrated P
+-            const int32_t k = shadow->n_expert_used();
++            const int32_t k = shadow ? shadow->n_expert_used() : heads.front().set->top_k;
+             std::fwrite("SHH1", 1, 4, head_dump);
+             std::fwrite(&k, sizeof(int32_t), 1, head_dump);
+         }
+@@ -1408,7 +1531,7 @@ struct llama_context::shadow_controller {
+         for (int32_t j = 0; j < taps->n_anchors(); ++j) {
+             stores.push_back(taps->store(j));   // the shadow's stores, then the sidecars' extra taps (0021)
+         }
+-        const auto & sched = shadow->schedule_target_slot();
++        const auto & sched = sched_slots();
+         llama_shadow_head_result res;
+         auto set_idle = [&]() {
+             {
+diff --git a/src/llama-shadow-heads.cpp b/src/llama-shadow-heads.cpp
+index 256ed9b..159130e 100644
+--- a/src/llama-shadow-heads.cpp
++++ b/src/llama-shadow-heads.cpp
+@@ -6,6 +6,7 @@
+ #include "ggml-cpp.h"
+ #include "ggml-cuda.h"
+ #include "ggml-cuda-shadow-head.h"
++#include "ggml-cuda-gptoss-head.h"
+ #include "gguf.h"
+ 
+ #include <algorithm>
+@@ -139,8 +140,8 @@ std::unique_ptr<llama_shadow_heads> llama_shadow_heads::load(const std::string &
+     };
+ 
+     res->version = get_u32("version");
+-    if (res->version != 1 && res->version != 2) {
+-        throw fail("unsupported shadow_heads.version (expected 1, or 2 with taps)");
++    if (res->version != 1 && res->version != 2 && res->version != 3) {
++        throw fail("unsupported shadow_heads.version (expected 1, 2 with taps, or 3 for gpt-oss anchor MLPs)");
+     }
+     const int32_t n_heads = get_u32("n_heads");
+     res->n_expert   = get_u32("n_expert");
+@@ -148,10 +149,165 @@ std::unique_ptr<llama_shadow_heads> llama_shadow_heads::load(const std::string &
+     res->anchor_dim = get_u32("anchor_dim");
+     res->source     = get_str("source");
+     if (n_heads < 0 || res->n_expert < 1 || res->top_k < 1 || res->top_k > 32 || res->top_k > res->n_expert ||
+-            res->anchor_dim < 1) {
++            res->anchor_dim < (res->version == 3 ? 0 : 1)) {
+         throw fail("bad header (n_heads, n_expert, top_k, anchor_dim)");
+     }
+ 
++    // version 3: gpt-oss anchor MLPs (llamacpp/convert_gptoss_heads.py), no shadow
++    if (res->version == 3) {
++        res->width      = get_u32("width");
++        res->norm_eps   = get_f64("norm_eps");
++        res->input_kind = get_str("input");
++        res->lead       = get_u32("lead");
++        const int32_t r = res->anchor_dim;
++        if (res->width < 2 || res->width % 2 || !(res->norm_eps > 0.0) ||
++                (res->input_kind == "full") != (r == 0) || (r > 0 && res->input_kind != "r" + std::to_string(r))) {
++            throw fail("version 3: bad width, norm_eps or input (rNNN needs anchor_dim NNN, full needs 0)");
++        }
++        const auto names = get_strs("taps");
++        if (names.empty() || names.size() > GGML_CUDA_GPTOSS_HEAD_MAX_INPUTS) {
++            throw fail("version 3 needs 1-8 taps");
++        }
++        auto tap_of = [&](const std::string & n) {
++            for (size_t t = 0; t < names.size(); ++t) {
++                if (names[t] == n) {
++                    return (int32_t) t;
++                }
++            }
++            throw fail("unknown tap " + n);
++        };
++        for (size_t ti = 0; ti < names.size(); ++ti) {
++            const auto & n = names[ti];
++            llama_shadow_tap t;
++            t.name      = n;
++            t.anchor    = (int32_t) ti;
++            const int64_t vid = key("tap." + n + ".visit");
++            if (gguf_get_kv_type(raw, vid) != GGUF_TYPE_INT32) {
++                throw fail("shadow_heads.tap." + n + ".visit is not int32");
++            }
++            t.visit     = gguf_get_val_i32(raw, vid);
++            t.source    = get_str("tap." + n + ".source");
++            t.width     = res->width;
++            t.row_width = r + res->width;
++            t.norm_eps  = res->norm_eps;
++            if (t.visit < 0 || (ti > 0 && t.visit <= res->taps.back().visit)) {
++                throw fail("tap " + n + ": visits must be >= 0 and increase");
++            }
++            if (r > 0) {
++                t.mean    = tensor("tap." + n + ".mean");
++                t.basis_t = tensor("tap." + n + ".basis_t");
++                if (t.mean->type != GGML_TYPE_F32 || t.basis_t->type != GGML_TYPE_F32 || ggml_n_dims(t.mean) != 1 ||
++                        t.mean->ne[0] != res->width || ggml_n_dims(t.basis_t) != 2 || t.basis_t->ne[0] != res->width ||
++                        t.basis_t->ne[1] != r || !ggml_is_contiguous(t.basis_t)) {
++                    throw fail("tap " + n + ": needs F32 mean [width] and basis_t [width, anchor_dim]");
++                }
++                for (const ggml_tensor * x : { t.mean, t.basis_t }) {
++                    const float * d = (const float *) x->data;
++                    for (int64_t i = 0; i < ggml_nelements(x); ++i) {
++                        if (!std::isfinite(d[i])) {
++                            throw fail("tap " + n + ": mean and basis_t must be finite");
++                        }
++                    }
++                }
++            }
++            res->taps.push_back(std::move(t));
++        }
++        std::vector<int32_t> all_layers;
++        for (int32_t i = 0; i < n_heads; ++i) {
++            const std::string k = "head." + std::to_string(i) + ".";
++            llama_shadow_head h;
++            h.kind       = 3;
++            h.name       = get_str(k + "name");
++            h.source     = get_str(k + "source");
++            h.inputs     = get_strs(k + "inputs");
++            h.visits     = get_arr(k + "layers", GGUF_TYPE_INT32, (int32_t *) nullptr);
++            h.fire_after = get_str(k + "fire_after");
++            h.d_in       = get_u32(k + "d_in");
++            h.hidden     = get_u32(k + "hidden");
++            h.context    = get_u32(k + "context");
++            h.gate       = get_f64(k + "gate");
++            h.in_off     = 0;
++            h.in_dim     = r > 0 ? r : res->width;
++            if (h.inputs.empty() || h.inputs.size() > GGML_CUDA_GPTOSS_HEAD_MAX_INPUTS || h.visits.empty() || h.hidden < 1 ||
++                    h.context < 0) {
++                throw fail("head " + h.name + ": needs 1-8 inputs, at least one layer, hidden >= 1, context >= 0");
++            }
++            for (const auto & a : h.inputs) {
++                h.input_anchor.push_back(tap_of(a));
++            }
++            h.fire_anchor = tap_of(h.fire_after);
++            for (int32_t a : h.input_anchor) {
++                if (a > h.fire_anchor) {
++                    throw fail("head " + h.name + ": reads a tap after its firing tap " + h.fire_after);
++                }
++            }
++            if (h.d_in != (int32_t) h.inputs.size() * h.in_dim * (h.context > 0 ? 2 : 1)) {
++                throw fail("head " + h.name + ": d_in must be inputs x input width (x 2 with context)");
++            }
++            for (int32_t L : h.visits) {
++                if (L <= res->taps[h.fire_anchor].visit || std::find(all_layers.begin(), all_layers.end(), L) != all_layers.end()) {
++                    throw fail("head " + h.name + ": layer " + std::to_string(L) + " is not after its tap or is served twice");
++                }
++                all_layers.push_back(L);
++            }
++            const int64_t nL = h.n_visits(), H = h.hidden, E = res->n_expert, D = h.d_in, Wd = res->width;
++            h.U  = tensor(k + "U");
++            h.Ub = tensor(k + "Ub");
++            h.V  = tensor(k + "V");
++            h.Vb = tensor(k + "Vb");
++            h.s  = tensor(k + "s");
++            h.W  = tensor(k + "W");
++            h.b  = tensor(k + "b");
++            auto shape = [](const ggml_tensor * t, int64_t a, int64_t b, int64_t c) {
++                return t->ne[0] == a && t->ne[1] == b && t->ne[2] == c && t->ne[3] == 1 && ggml_is_contiguous(t);
++            };
++            if (h.U->type != h.V->type || h.U->type != h.W->type || (h.U->type != GGML_TYPE_F16 && h.U->type != GGML_TYPE_F32) ||
++                    h.Ub->type != GGML_TYPE_F32 || h.Vb->type != GGML_TYPE_F32 || h.s->type != GGML_TYPE_F32 ||
++                    h.b->type != GGML_TYPE_F32 || !shape(h.U, D, H, nL) || !shape(h.Ub, H, nL, 1) || !shape(h.V, E, H, nL) ||
++                    !shape(h.Vb, E, nL, 1) || !shape(h.s, nL, 1, 1) || !shape(h.W, Wd, E, nL) || !shape(h.b, E, nL, 1)) {
++                throw fail("head " + h.name + ": U [d_in, hidden, layers], V [n_expert, hidden, layers], W [width, n_expert, "
++                           "layers] (all F16 or all F32), Ub / Vb / s / b F32 of matching shapes");
++            }
++            h.w_f16 = h.U->type == GGML_TYPE_F16;
++            for (const ggml_tensor * t : { h.U, h.V, h.W }) {
++                auto & dst = t == h.U ? h.U_f32 : t == h.V ? h.V_f32 : h.W_f32;
++                dst.resize(ggml_nelements(t));
++                if (h.w_f16) {
++                    ggml_fp16_to_fp32_row((const ggml_fp16_t *) t->data, dst.data(), ggml_nelements(t));
++                } else {
++                    std::memcpy(dst.data(), t->data, ggml_nbytes(t));
++                }
++            }
++            res->heads.push_back(std::move(h));
++
++            // the stored probes: the CPU reference must reproduce them (ids exactly, logits to 1e-3 relative)
++            const auto & hh = res->heads.back();
++            const auto px   = get_arr(k + "probe.x",   GGUF_TYPE_FLOAT32, (float *) nullptr);
++            const auto pxa  = get_arr(k + "probe.xa",  GGUF_TYPE_FLOAT32, (float *) nullptr);
++            const auto pid  = get_arr(k + "probe.ids", GGUF_TYPE_INT32,   (int32_t *) nullptr);
++            const auto praw = get_arr(k + "probe.raw", GGUF_TYPE_FLOAT32, (float *) nullptr);
++            const size_t per = (size_t) nL * res->top_k, n_probe = px.size() / std::max<int64_t>(1, D);
++            if (px.empty() || px.size() % D || pxa.size() != n_probe * Wd || pid.size() != n_probe * per || praw.size() != pid.size()) {
++                throw fail("head " + hh.name + ": malformed probes");
++            }
++            llama_shadow_head_result rr;
++            for (size_t n = 0; n < n_probe; ++n) {
++                res->eval_cpu_v3(i, px.data() + n * D, pxa.data() + n * Wd, rr);
++                for (size_t q = 0; q < per; ++q) {
++                    const float ref = praw[n * per + q];
++                    if (rr.ids[q] != pid[n * per + q] || std::fabs(rr.raw[q] - ref) > 1e-3f * std::max(1.0f, std::fabs(ref))) {
++                        throw fail("head " + hh.name + ": probe " + std::to_string(n) + " mismatch (id " +
++                                std::to_string(rr.ids[q]) + " vs " + std::to_string(pid[n * per + q]) + ")");
++                    }
++                }
++            }
++        }
++        if (n_heads == 0 && res->taps.empty()) {
++            throw fail("no heads and no taps");
++        }
++        return res;
++    }
++
+     // version 2: target taps for anchors the shadow does not read (convert_heads.py --tap), in store index order
+     if (res->version == 2) {
+         const auto names = get_strs("taps");
+@@ -362,17 +518,24 @@ bool llama_shadow_heads::init_taps(ggml_backend_dev_t device, uint32_t rows) {
+                             /*.no_alloc =*/ true };
+     store_ctx = ggml_init(sp);
+     for (auto & t : taps) {
+-        t.d_mean    = ggml_dup_tensor(taps_ctx, t.mean);
+-        t.d_std     = ggml_dup_tensor(taps_ctx, t.stdev);
+-        t.d_basis_t = ggml_dup_tensor(taps_ctx, t.basis_t);
+-        t.store     = ggml_new_tensor_2d(store_ctx, GGML_TYPE_F32, anchor_dim, rows);
+-        ggml_format_name(t.d_mean,    "tap_mean-%d", t.anchor);
+-        ggml_format_name(t.d_std,     "tap_std-%d", t.anchor);
+-        ggml_format_name(t.d_basis_t, "tap_basis_t-%d", t.anchor);
++        if (t.mean) {
++            t.d_mean    = ggml_dup_tensor(taps_ctx, t.mean);
++            ggml_format_name(t.d_mean,    "tap_mean-%d", t.anchor);
++        }
++        if (t.stdev) {
++            t.d_std     = ggml_dup_tensor(taps_ctx, t.stdev);
++            ggml_format_name(t.d_std,     "tap_std-%d", t.anchor);
++        }
++        if (t.basis_t) {
++            t.d_basis_t = ggml_dup_tensor(taps_ctx, t.basis_t);
++            ggml_format_name(t.d_basis_t, "tap_basis_t-%d", t.anchor);
++        }
++        t.store     = ggml_new_tensor_2d(store_ctx, GGML_TYPE_F32, version == 3 ? t.row_width : anchor_dim, rows);
+         ggml_format_name(t.store,     "anchor_store-%d", t.anchor);
+     }
+     ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(device);
+-    taps_buf  = ggml_backend_alloc_ctx_tensors_from_buft(taps_ctx, buft);
++    taps_buf  = ggml_get_first_tensor(taps_ctx) ? ggml_backend_alloc_ctx_tensors_from_buft(taps_ctx, buft)
++                                                : ggml_backend_buft_alloc_buffer(buft, 64);   // version 3, full inputs
+     store_buf = ggml_backend_alloc_ctx_tensors_from_buft(store_ctx, buft);
+     if (!taps_buf || !store_buf) {
+         LLAMA_LOG_WARN("%s: cannot allocate the taps' device buffers\n", __func__);
+@@ -381,15 +544,33 @@ bool llama_shadow_heads::init_taps(ggml_backend_dev_t device, uint32_t rows) {
+     ggml_backend_buffer_set_usage(taps_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+     ggml_backend_buffer_clear(store_buf, 0);
+     for (auto & t : taps) {
+-        ggml_backend_tensor_set(t.d_mean,    t.mean->data,    0, ggml_nbytes(t.mean));
+-        ggml_backend_tensor_set(t.d_std,     t.stdev->data,     0, ggml_nbytes(t.stdev));
+-        ggml_backend_tensor_set(t.d_basis_t, t.basis_t->data, 0, ggml_nbytes(t.basis_t));
++        if (t.d_mean) {
++            ggml_backend_tensor_set(t.d_mean,    t.mean->data,    0, ggml_nbytes(t.mean));
++        }
++        if (t.d_std) {
++            ggml_backend_tensor_set(t.d_std,     t.stdev->data,     0, ggml_nbytes(t.stdev));
++        }
++        if (t.d_basis_t) {
++            ggml_backend_tensor_set(t.d_basis_t, t.basis_t->data, 0, ggml_nbytes(t.basis_t));
++        }
+     }
+     return true;
+ }
+ 
+ ggml_tensor * llama_shadow_heads::build_tap_projection(ggml_context * ctx, ggml_tensor * x, int32_t ti) const {
+     const auto & t = taps.at(ti);
++    if (version == 3) {
++        // [z | x] per token: x = h / rms(h) (no gain), z = (x - mu) @ P for rNNN inputs
++        GGML_ASSERT(x->ne[0] == t.width);
++        ggml_tensor * xr = ggml_rms_norm(ctx, x, (float) t.norm_eps);
++        if (anchor_dim == 0) {
++            return xr;
++        }
++        GGML_ASSERT(t.d_basis_t && t.d_mean);
++        ggml_tensor * z = ggml_mul_mat(ctx, t.d_basis_t, ggml_sub(ctx, xr, t.d_mean));
++        ggml_prec_set_acc(z, GGML_PREC_F32);
++        return ggml_concat(ctx, z, xr, 0);
++    }
+     GGML_ASSERT(t.d_basis_t && x->ne[0] == t.width);
+     ggml_tensor * xn = ggml_div(ctx, ggml_sub(ctx, x, t.d_mean), t.d_std);
+     ggml_tensor * z  = ggml_mul_mat(ctx, t.d_basis_t, xn);
+@@ -399,6 +580,29 @@ ggml_tensor * llama_shadow_heads::build_tap_projection(ggml_context * ctx, ggml_
+ 
+ void llama_shadow_heads::project_cpu(int32_t ti, const float * x, float * z) const {
+     const auto & t = taps.at(ti);
++    if (version == 3) {   // z [anchor_dim] then x [width]
++        double ss = 0.0;
++        for (int32_t i = 0; i < t.width; ++i) {
++            ss += (double) x[i] * x[i];
++        }
++        const double inv = 1.0 / std::sqrt(ss / t.width + t.norm_eps);
++        std::vector<double> xr(t.width);
++        for (int32_t i = 0; i < t.width; ++i) {
++            xr[i] = x[i] * inv;
++            z[anchor_dim + i] = (float) xr[i];
++        }
++        if (anchor_dim > 0) {
++            const float * mu = (const float *) t.mean->data, * b = (const float *) t.basis_t->data;
++            for (int32_t r = 0; r < anchor_dim; ++r) {
++                double acc = 0.0;
++                for (int32_t i = 0; i < t.width; ++i) {
++                    acc += (double) b[(size_t) r * t.width + i] * (xr[i] - mu[i]);
++                }
++                z[r] = (float) acc;
++            }
++        }
++        return;
++    }
+     const float * mean = (const float *) t.mean->data, * sd = (const float *) t.stdev->data;
+     const float * b = (const float *) t.basis_t->data;   // [anchor_dim][width]
+     std::vector<double> xn(t.width);
+@@ -417,9 +621,85 @@ void llama_shadow_heads::project_cpu(int32_t ti, const float * x, float * z) con
+ 
+ bool llama_shadow_heads::same_tap(const llama_shadow_tap & a, const llama_shadow_tap & b) {
+     auto same = [](const ggml_tensor * x, const ggml_tensor * y) {
++        if (!x || !y) {
++            return x == y;
++        }
+         return ggml_are_same_shape(x, y) && x->type == y->type && std::memcmp(x->data, y->data, ggml_nbytes(x)) == 0;
+     };
+-    return a.anchor == b.anchor && a.visit == b.visit && same(a.mean, b.mean) && same(a.stdev, b.stdev) && same(a.basis_t, b.basis_t);
++    return a.anchor == b.anchor && a.visit == b.visit && a.row_width == b.row_width && a.norm_eps == b.norm_eps &&
++           same(a.mean, b.mean) && same(a.stdev, b.stdev) && same(a.basis_t, b.basis_t);
++}
++
++void llama_shadow_heads::gather_cpu(int32_t hi, const std::vector<const float *> & rows, llama_pos pos, float * in, float * xa) const {
++    const llama_shadow_head & h = heads[hi];
++    const int32_t rw = taps.at(h.fire_anchor).row_width, d_cur = (int32_t) h.input_anchor.size() * h.in_dim;
++    const int32_t n_ctx = std::min<int32_t>(h.context, pos);
++    for (size_t ia = 0; ia < h.input_anchor.size(); ++ia) {
++        const float * st = rows[h.input_anchor[ia]] + h.in_off;
++        for (int32_t c = 0; c < h.in_dim; ++c) {
++            in[ia * h.in_dim + c] = st[(size_t) pos * rw + c];
++            if (h.context > 0) {
++                float acc = 0.0f;   // as the kernel: F32, rows pos - 1 .. pos - n_ctx in order
++                for (int32_t s = 1; s <= n_ctx; ++s) {
++                    acc += st[(size_t) (pos - s) * rw + c];
++                }
++                in[d_cur + ia * h.in_dim + c] = n_ctx > 0 ? acc / (float) n_ctx : 0.0f;
++            }
++        }
++    }
++    const float * x = rows[h.fire_anchor] + (size_t) pos * rw + anchor_dim;
++    std::copy(x, x + width, xa);
++}
++
++void llama_shadow_heads::eval_cpu_v3(int32_t hi, const float * in, const float * xa, llama_shadow_head_result & r) const {
++    const llama_shadow_head & h = heads[hi];
++    const int32_t nL = h.n_visits(), E = n_expert, k = top_k, H = h.hidden, D = h.d_in, Wd = width;
++    const float * Ub = (const float *) h.Ub->data, * Vb = (const float *) h.Vb->data;
++    const float * sc = (const float *) h.s->data, * bb = (const float *) h.b->data;
++    std::vector<double> hid(H), lg(E);
++    r.n_visits = nL;
++    r.k = k;
++    r.ids.assign((size_t) nL * k, -1);
++    r.raw.assign((size_t) nL * k, 0.0f);
++    r.p.assign((size_t) nL * k, 0.0f);
++    r.n_keep.assign(nL, 0);
++    std::vector<int32_t> order(E);
++    for (int32_t l = 0; l < nL; ++l) {
++        for (int32_t o = 0; o < H; ++o) {
++            double acc = Ub[(size_t) l * H + o];
++            const float * row = h.U_f32.data() + ((size_t) l * H + o) * D;
++            for (int32_t i = 0; i < D; ++i) {
++                acc += (double) row[i] * (double) in[i];
++            }
++            hid[o] = 0.5 * acc * (1.0 + std::erf(acc / std::sqrt(2.0)));
++        }
++        for (int32_t e = 0; e < E; ++e) {
++            double prior = bb[(size_t) l * E + e];
++            const float * wr = h.W_f32.data() + ((size_t) l * E + e) * Wd;
++            for (int32_t i = 0; i < Wd; ++i) {
++                prior += (double) wr[i] * (double) xa[i];
++            }
++            double mlp = Vb[(size_t) l * E + e];
++            for (int32_t o = 0; o < H; ++o) {
++                mlp += hid[o] * (double) h.V_f32[((size_t) l * H + o) * E + e];
++            }
++            lg[e] = (double) sc[l] * prior + mlp;
++        }
++        for (int32_t e = 0; e < E; ++e) {
++            order[e] = e;
++        }
++        std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int32_t a, int32_t b) {
++            return lg[a] > lg[b] || (lg[a] == lg[b] && a < b);
++        });
++        for (int32_t t = 0; t < k; ++t) {
++            const double v = lg[order[t]];
++            const float  p = (float) (1.0 / (1.0 + std::exp(-v)));
++            r.ids[(size_t) l * k + t] = order[t];
++            r.raw[(size_t) l * k + t] = (float) v;
++            r.p  [(size_t) l * k + t] = p;
++            r.n_keep[l] += (double) p > h.gate ? 1 : 0;
++        }
++    }
+ }
+ 
+ void llama_shadow_heads::eval_cpu(int32_t hi, const float * x, llama_shadow_head_result & r) const {
+@@ -480,7 +760,8 @@ bool llama_shadow_heads::init_device(ggml_backend_dev_t device) {
+         return false;
+     }
+     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+-    head_fn = reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_shadow_head") : nullptr;
++    head_fn = reg ? ggml_backend_reg_get_proc_address(reg, version == 3 ? "ggml_backend_cuda_gptoss_head"
++                                                                         : "ggml_backend_cuda_shadow_head") : nullptr;
+     if (!head_fn) {
+         return false;
+     }
+@@ -492,6 +773,18 @@ bool llama_shadow_heads::init_device(ggml_backend_dev_t device) {
+         const auto & h = heads[i];
+         auto & d = dev[i];
+         const int32_t nv = h.n_visits();
++        d.out     = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, nv * (1 + 3 * top_k));
++        if (h.kind == 3) {
++            d.U  = ggml_dup_tensor(dev_ctx, h.U);
++            d.Ub = ggml_dup_tensor(dev_ctx, h.Ub);
++            d.V  = ggml_dup_tensor(dev_ctx, h.V);
++            d.Vb = ggml_dup_tensor(dev_ctx, h.Vb);
++            d.s  = ggml_dup_tensor(dev_ctx, h.s);
++            d.W  = ggml_dup_tensor(dev_ctx, h.W);
++            d.b  = ggml_dup_tensor(dev_ctx, h.b);
++            d.scratch = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_F32, ggml_cuda_gptoss_head_scratch(h.d_in, nv, h.hidden, n_expert));
++            continue;
++        }
+         d.w1      = ggml_dup_tensor(dev_ctx, h.w1);
+         d.b1      = ggml_dup_tensor(dev_ctx, h.b1);
+         d.w2      = ggml_dup_tensor(dev_ctx, h.w2);
+@@ -500,7 +793,6 @@ bool llama_shadow_heads::init_device(ggml_backend_dev_t device) {
+         d.rates   = ggml_new_tensor_2d(dev_ctx, GGML_TYPE_F32, h.max_edges - 1, nv);
+         d.n_edges = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, nv);
+         d.scratch = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_F32, h.hidden + nv * n_expert);
+-        d.out     = ggml_new_tensor_1d(dev_ctx, GGML_TYPE_I32, nv * (1 + 3 * top_k));
+     }
+     dev_buf = ggml_backend_alloc_ctx_tensors_from_buft(dev_ctx, ggml_backend_dev_buffer_type(device));
+     if (!dev_buf) {
+@@ -526,6 +818,13 @@ bool llama_shadow_heads::init_device(ggml_backend_dev_t device) {
+     for (size_t i = 0; i < heads.size(); ++i) {
+         const auto & h = heads[i];
+         auto & d = dev[i];
++        if (h.kind == 3) {
++            for (auto [dst, src] : { std::pair{ d.U, h.U }, { d.Ub, h.Ub }, { d.V, h.V }, { d.Vb, h.Vb }, { d.s, h.s },
++                                     { d.W, h.W }, { d.b, h.b } }) {
++                ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
++            }
++            continue;
++        }
+         ggml_backend_tensor_set(d.w1, h.w1->data, 0, ggml_nbytes(h.w1));
+         ggml_backend_tensor_set(d.b1, h.b1->data, 0, ggml_nbytes(h.b1));
+         ggml_backend_tensor_set(d.w2, h.w2->data, 0, ggml_nbytes(h.w2));
+@@ -555,6 +854,47 @@ bool llama_shadow_heads::launch(int32_t hi, ggml_backend_t backend, const std::v
+     }
+     const auto & h = heads[hi];
+     auto & d = dev[hi];
++    if (h.kind == 3) {
++        ggml_cuda_gptoss_head_args g = {};
++        g.n_inputs = (int32_t) h.input_anchor.size();
++        const int32_t rw = taps.at(h.fire_anchor).row_width;
++        for (int32_t i = 0; i <= g.n_inputs; ++i) {
++            const int32_t j = i < g.n_inputs ? h.input_anchor[i] : h.fire_anchor;
++            if (j >= (int32_t) stores.size() || !stores[j] || stores[j]->type != GGML_TYPE_F32 || stores[j]->ne[0] != rw ||
++                    pos < 0 || pos >= stores[j]->ne[1] || !ggml_is_contiguous(stores[j])) {
++                return false;
++            }
++            (i < g.n_inputs ? g.stores[i] : g.fire_store) = (const float *) stores[j]->data;
++        }
++        g.row_stride = rw;
++        g.in_off     = h.in_off;
++        g.in_dim     = h.in_dim;
++        g.x_off      = anchor_dim;
++        g.width      = width;
++        g.pos        = pos;
++        g.context    = h.context;
++        g.n_layers   = h.n_visits();
++        g.hidden     = h.hidden;
++        g.n_expert   = n_expert;
++        g.top_k      = top_k;
++        g.w_f16      = h.w_f16 ? 1 : 0;
++        g.U  = d.U->data;
++        g.Ub = (const float *) d.Ub->data;
++        g.V  = d.V->data;
++        g.Vb = (const float *) d.Vb->data;
++        g.s  = (const float *) d.s->data;
++        g.W  = d.W->data;
++        g.b  = (const float *) d.b->data;
++        g.gate    = h.gate;
++        g.scratch = (float *) d.scratch->data;
++        g.out     = (int32_t *) d.out->data;
++        if (!((ggml_backend_cuda_gptoss_head_t) head_fn)(backend, &g)) {
++            return false;
++        }
++        ggml_backend_tensor_get_async(backend, d.out, d.host_out, 0, ggml_nbytes(d.out));
++        ggml_backend_event_record(d.done, backend);
++        return true;
++    }
+     ggml_cuda_shadow_head_args a = {};
+     a.n_inputs = (int32_t) h.inputs.size();
+     for (int32_t i = 0; i < a.n_inputs; ++i) {
+diff --git a/src/llama-shadow-heads.h b/src/llama-shadow-heads.h
+index 2d795cd..21e4bee 100644
+--- a/src/llama-shadow-heads.h
++++ b/src/llama-shadow-heads.h
+@@ -17,6 +17,14 @@
+ // layout). The live controller adds them to the target's anchor taps (llama_anchor_taps::add_extra) with stores the
+ // sidecar owns, so heads can read them while the shadow and its anchors stay exactly as they were. A sidecar may hold
+ // taps and no heads (a taps-only sidecar, for the tap parity check).
++//
++// Version 3 (gpt-oss anchor MLPs, research repo llamacpp/convert_gptoss_heads.py from gptoss/mlp_engine_train.py): no
++// shadow. Each tap writes one store row per position, [z | x]: x = h / rms(h) (RMS norm without gain, the target's eps)
++// and, for rNNN inputs, z = (x - mu) @ P (anchor_dim = NNN; 0 for full-width inputs). A head serves the target layers of
++// one anchor with independent per-layer MLPs on the concatenated z (or x) of its input anchors (and their mean over the
++// previous `context` positions) plus the target's router of that layer on the firing anchor's x as a prior:
++//   logit[l] = s[l] (W[l] x_a + b[l]) + V[l]^T GELU_erf(U[l] in + Ub[l]) + Vb[l], top_k, P = sigmoid(logit)
++// Tap indices are the order of shadow_heads.taps; visits are target layers (gpt-oss: one visit per layer).
+ 
+ #include "llama.h"
+ #include "ggml.h"
+@@ -53,6 +61,13 @@ struct llama_shadow_head {
+     int32_t              max_edges = 0;
+     std::vector<double>  edges;     // [n_visits][max_edges], padded with +inf
+     std::vector<float>   rates;     // [n_visits][max_edges - 1], padded with the last rate
++    // version 3 (gpt-oss): visits are the served target layers, input_anchor / fire_anchor are tap indices
++    int32_t kind    = 1;             // 1: shared hidden layer (versions 1 and 2), 3: per-layer MLPs + router prior
++    int32_t context = 0;             // also the mean of the inputs at the previous `context` positions
++    int32_t in_off  = 0;             // the input slice of a store row
++    int32_t in_dim  = 0;
++    ggml_tensor * U = nullptr, * Ub = nullptr, * V = nullptr, * Vb = nullptr, * s = nullptr, * W = nullptr, * b = nullptr;
++    std::vector<float> U_f32, V_f32, W_f32;   // CPU reference copies
+ 
+     ggml_tensor * w1 = nullptr;     // host copies (sidecar context): [d_in, hidden], [hidden], [hidden, n_out], [n_out]
+     ggml_tensor * b1 = nullptr;
+@@ -71,6 +86,8 @@ struct llama_shadow_tap {
+     int32_t       anchor = -1;
+     int32_t       visit  = -1;
+     int32_t       width  = 0;          // raw anchor width (the target's n_embd)
++    int32_t       row_width = 0;       // floats per store row (version 3: anchor_dim + width; else anchor_dim)
++    double        norm_eps  = -1.0;    // version 3: RMS-normalize x with this eps before projecting
+     ggml_tensor * mean    = nullptr;   // [width]
+     ggml_tensor * stdev   = nullptr;   // [width] (not `std`: GCC rejects a member that changes the meaning of std::)
+     ggml_tensor * basis_t = nullptr;   // [width, anchor_dim] (ggml order)
+@@ -90,6 +107,10 @@ public:
+ 
+     // CPU reference (double accumulation): x = the head's raw input row [d_in] (its anchors concatenated)
+     LLAMA_API void eval_cpu(int32_t h, const float * x, llama_shadow_head_result & r) const;
++    // version 3 CPU reference: in = the input [d_in] (gather_cpu), xa = the firing anchor's x [width]
++    LLAMA_API void eval_cpu_v3(int32_t h, const float * in, const float * xa, llama_shadow_head_result & r) const;
++    // version 3: the kernel's gather from host copies of the stores (rows[t] = tap t's store, row_width floats per row)
++    LLAMA_API void gather_cpu(int32_t h, const std::vector<const float *> & rows, llama_pos pos, float * in, float * xa) const;
+ 
+     // Version-2 taps: device copies of their projections and a zeroed [anchor_dim, rows] F32 store each, on `dev`
+     LLAMA_API bool init_taps(ggml_backend_dev_t dev, uint32_t rows);
+@@ -119,6 +140,10 @@ public:
+     int32_t                        top_k      = 0;
+     int32_t                        anchor_dim = 0;
+     int32_t                        version    = 1;
++    int32_t                        width      = 0;     // version 3: the target's n_embd (the x part of a store row)
++    double                         norm_eps   = 0.0;   // version 3
++    std::string                    input_kind;         // version 3: "rNNN" or "full"
++    int32_t                        lead       = 0;     // version 3: the engine lead the layers were assigned for
+     std::vector<llama_shadow_head> heads;
+     std::vector<llama_shadow_tap>  taps;       // version 2, in store index order
+ 
+@@ -131,13 +156,14 @@ private:
+     ggml_context * store_ctx = nullptr;    // the taps' anchor stores
+     ggml_backend_buffer_t taps_buf  = nullptr;
+     ggml_backend_buffer_t store_buf = nullptr;
+-    void * head_fn = nullptr;              // ggml_backend_cuda_shadow_head_t
++    void * head_fn = nullptr;              // ggml_backend_cuda_shadow_head_t (version 3: ggml_backend_cuda_gptoss_head_t)
+     bool dev_ready = false;
+ 
+     struct dev_head {
+         ggml_tensor * w1 = nullptr, * b1 = nullptr, * w2 = nullptr, * b2 = nullptr;
+         ggml_tensor * edges = nullptr, * rates = nullptr, * n_edges = nullptr;
+         ggml_tensor * scratch = nullptr, * out = nullptr;
++        ggml_tensor * U = nullptr, * Ub = nullptr, * V = nullptr, * Vb = nullptr, * s = nullptr, * W = nullptr, * b = nullptr;
+         ggml_backend_event_t done = nullptr;   // recorded after the readback; blocking-sync where the backend offers it
+         int32_t * host_out = nullptr;   // in host_buf (pinned when the device has a host buffer type)
+     };
+diff --git a/src/models/openai-moe.cpp b/src/models/openai-moe.cpp
+index 920acbb..e406c09 100644
+--- a/src/models/openai-moe.cpp
++++ b/src/models/openai-moe.cpp
+@@ -1,5 +1,7 @@
+ #include "models.h"
+ 
++#include "../llama-anchor-taps.h"
++
+ void llama_model_openai_moe::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+@@ -135,6 +137,21 @@ llama_model_openai_moe::graph::graph(const llm_graph_params & params) : llm_grap
+         cur = build_cvec(cur, il);
+         cb(cur, "l_out", il);
+ 
++        // anchor taps (gpt-oss anchor-MLP heads, sidecar version 3 of llama-shadow-heads.h): after the layers the heads
++        // read, write [z | x] of this layer's output into their stores (expanded here, so the write runs right after
++        // the layer, before the later layers in graph order). A layer is one visit; the last layer is never tapped
++        // (its rows are cropped to the outputs).
++        if (anchor_taps && il < n_layer - 1) {
++            for (size_t j = 0; j < anchor_taps->visits.size(); ++j) {
++                if (anchor_taps->visits[j] == il) {
++                    ggml_tensor * w = anchor_taps->build(ctx0, cur, inp_pos, (int32_t) j);
++                    ggml_build_forward_expand(gf, w);
++                    res->t_anchor_taps.resize(anchor_taps->visits.size(), nullptr);
++                    res->t_anchor_taps[j] = w;
++                }
++            }
++        }
++
+         // input for next layer
+         inpL = cur;
+     }
+diff --git a/tools/shadow-heads/shadow-heads.cpp b/tools/shadow-heads/shadow-heads.cpp
+index 8470c22..1691efb 100644
+--- a/tools/shadow-heads/shadow-heads.cpp
++++ b/tools/shadow-heads/shadow-heads.cpp
+@@ -15,6 +15,11 @@
+ // store, on the device) and the CPU reference, prints their agreement and writes the device result to --proj-out
+ // (float32 [positions, n_taps, anchor_dim]) for heads_parity.py --taps. --anchors may then be omitted for a taps-only
+ // sidecar.
++//
++// Version 3 (gpt-oss anchor MLPs): store rows are [z | x] (anchor_dim + width floats), --anchors is the live run's
++// LLAMA_SHADOW_ANCHOR_DUMP of those rows (float32 [positions, n_taps, anchor_dim + width]); the heads run at every
++// position (the context rows are the earlier positions of the same file). --raw takes the trace's raw residuals
++// [positions, n_taps, width] and checks the taps' [z | x] rows.
+ 
+ #include "llama-shadow-heads.h"
+ 
+@@ -116,7 +121,7 @@ static int check_taps(llama_shadow_heads & hs, const std::string & raw_path, con
+         return 1;
+     }
+     const int64_t N = n_limit > 0 ? std::min<int64_t>(n_limit, shp[0]) : shp[0], NA = shp[1], W = shp[2];
+-    const int64_t R = hs.anchor_dim, NT = (int64_t) hs.taps.size();
++    const int64_t R = hs.version == 3 ? hs.taps[0].row_width : hs.anchor_dim, NT = (int64_t) hs.taps.size();
+     for (const auto & t : hs.taps) {
+         if (t.anchor >= NA || t.width != W) {
+             fprintf(stderr, "tap %s: anchor %d / width %d not in %s (%lld anchors x %lld)\n", t.name.c_str(), t.anchor, t.width,
+@@ -273,8 +278,9 @@ int main(int argc, char ** argv) {
+ 
+     std::vector<float> anc;
+     std::vector<int64_t> shp;
+-    if (!read_npy_f32(anchors_path, anc, shp) || shp.size() != 3 || shp[2] != hs->anchor_dim) {
+-        fprintf(stderr, "cannot read %s as float32 [positions, n_anchor, %d]\n", anchors_path.c_str(), hs->anchor_dim);
++    const int64_t row_w = hs->version == 3 ? hs->taps[0].row_width : hs->anchor_dim;
++    if (!read_npy_f32(anchors_path, anc, shp) || shp.size() != 3 || shp[2] != row_w) {
++        fprintf(stderr, "cannot read %s as float32 [positions, n_anchor, %lld]\n", anchors_path.c_str(), (long long) row_w);
+         return 1;
+     }
+     const int64_t N = n_limit > 0 ? std::min<int64_t>(n_limit, shp[0]) : shp[0], NA = shp[1], D = shp[2];
+@@ -328,19 +334,37 @@ int main(int argc, char ** argv) {
+             fwrite(&nv, sizeof(int32_t), 1, fo);
+         }
+     }
++    // version 3: per-anchor host copies of the store rows, for the CPU gather
++    std::vector<std::vector<float>> host_rows;
++    std::vector<const float *> host_ptr;
++    if (hs->version == 3) {
++        host_rows.resize(NA);
++        for (int64_t j = 0; j < NA; ++j) {
++            host_rows[j].resize((size_t) N * D);
++            for (int64_t t = 0; t < N; ++t) {
++                std::memcpy(host_rows[j].data() + t * D, anc.data() + ((size_t) t * NA + j) * D, D * sizeof(float));
++            }
++            host_ptr.push_back(host_rows[j].data());
++        }
++    }
+     int rc = 0;
+     for (size_t h = 0; h < hs->heads.size(); ++h) {
+         const auto & hd = hs->heads[h];
+         const int32_t nv = hd.n_visits(), k = hs->top_k;
+-        std::vector<float> x(hd.d_in);
++        std::vector<float> x(hd.d_in), xa(std::max(1, hs->width));
+         size_t same_order = 0, same_set = 0, p_diff = 0, keep_diff = 0, total = 0;
+         double max_raw = 0.0;
+         llama_shadow_head_result rc_cpu, rc_dev;
+         for (int64_t t = 0; t < N; ++t) {
+-            for (size_t i = 0; i < hd.inputs.size(); ++i) {
+-                std::memcpy(x.data() + i * D, anc.data() + ((size_t) t * NA + hd.input_anchor[i]) * D, D * sizeof(float));
++            if (hd.kind == 3) {
++                hs->gather_cpu((int32_t) h, host_ptr, (llama_pos) t, x.data(), xa.data());
++                hs->eval_cpu_v3((int32_t) h, x.data(), xa.data(), rc_cpu);
++            } else {
++                for (size_t i = 0; i < hd.inputs.size(); ++i) {
++                    std::memcpy(x.data() + i * D, anc.data() + ((size_t) t * NA + hd.input_anchor[i]) * D, D * sizeof(float));
++                }
++                hs->eval_cpu((int32_t) h, x.data(), rc_cpu);
+             }
+-            hs->eval_cpu((int32_t) h, x.data(), rc_cpu);
+             if (dev) {
+                 if (!hs->launch((int32_t) h, be, stores, (llama_pos) t) || !hs->finish((int32_t) h, be, rc_dev)) {
+                     fprintf(stderr, "head %zu: device eval failed at position %lld\n", h, (long long) t);
+-- 
+2.43.0.windows.1
+

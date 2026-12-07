@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 420" width="860" height="420" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Recall to speed, two hosts, separate panels">
+<rect width="860" height="420" fill="#ffffff"/>
+<text x="90" y="36" font-size="15" font-weight="600" fill="#1f2328">Host A (E2)</text>
+<text x="90" y="54" font-size="12" fill="#57606a">demand 21.583 ms/token</text>
+<line x1="90" y1="330.0" x2="420" y2="330.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="82" y="334.0" font-size="11" text-anchor="end" fill="#57606a">0%</text>
+<line x1="90" y1="281.9" x2="420" y2="281.9" stroke="#d0d7de" stroke-width="1"/>
+<text x="82" y="285.9" font-size="11" text-anchor="end" fill="#57606a">5%</text>
+<line x1="90" y1="233.7" x2="420" y2="233.7" stroke="#d0d7de" stroke-width="1"/>
+<text x="82" y="237.7" font-size="11" text-anchor="end" fill="#57606a">10%</text>
+<line x1="90" y1="185.6" x2="420" y2="185.6" stroke="#d0d7de" stroke-width="1"/>
+<text x="82" y="189.6" font-size="11" text-anchor="end" fill="#57606a">15%</text>
+<line x1="90" y1="137.4" x2="420" y2="137.4" stroke="#d0d7de" stroke-width="1"/>
+<text x="82" y="141.4" font-size="11" text-anchor="end" fill="#57606a">20%</text>
+<line x1="90" y1="89.3" x2="420" y2="89.3" stroke="#d0d7de" stroke-width="1"/>
+<text x="82" y="93.3" font-size="11" text-anchor="end" fill="#57606a">25%</text>
+<line x1="90.0" y1="330" x2="90.0" y2="334" stroke="#57606a"/>
+<text x="90.0" y="348" font-size="11" text-anchor="middle" fill="#57606a">55</text>
+<line x1="172.5" y1="330" x2="172.5" y2="334" stroke="#57606a"/>
+<text x="172.5" y="348" font-size="11" text-anchor="middle" fill="#57606a">65</text>
+<line x1="255.0" y1="330" x2="255.0" y2="334" stroke="#57606a"/>
+<text x="255.0" y="348" font-size="11" text-anchor="middle" fill="#57606a">75</text>
+<line x1="337.5" y1="330" x2="337.5" y2="334" stroke="#57606a"/>
+<text x="337.5" y="348" font-size="11" text-anchor="middle" fill="#57606a">85</text>
+<line x1="420.0" y1="330" x2="420.0" y2="334" stroke="#57606a"/>
+<text x="420.0" y="348" font-size="11" text-anchor="middle" fill="#57606a">95</text>
+<line x1="90" y1="330" x2="420" y2="330" stroke="#57606a"/>
+<path d="M145.1,252.2 L203.7,238.2 L390.5,87.3" fill="none" stroke="#57606a" stroke-width="1.5" stroke-dasharray="5,4"/>
+<circle cx="145.1" cy="252.2" r="5.5" fill="#8c6d1f"/>
+<text x="137.1" y="242.2" font-size="11.5" text-anchor="end" fill="#1f2328">token-only +8.08%</text>
+<circle cx="203.7" cy="238.2" r="5.5" fill="#0969da"/>
+<text x="209.7" y="256.2" font-size="11.5" text-anchor="start" fill="#1f2328">KV-borrow 360 +9.53%</text>
+<circle cx="390.5" cy="87.3" r="5.5" fill="#1a7f37"/>
+<text x="382.5" y="77.3" font-size="11.5" text-anchor="end" fill="#1f2328">perfect predictor +25.2%</text>
+<text x="500" y="36" font-size="15" font-weight="600" fill="#1f2328">Host B (E3), not comparable with A</text>
+<text x="500" y="54" font-size="12" fill="#57606a">demand 24.013 ms/token</text>
+<line x1="500" y1="330.0" x2="830" y2="330.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="492" y="334.0" font-size="11" text-anchor="end" fill="#57606a">0%</text>
+<line x1="500" y1="281.9" x2="830" y2="281.9" stroke="#d0d7de" stroke-width="1"/>
+<text x="492" y="285.9" font-size="11" text-anchor="end" fill="#57606a">5%</text>
+<line x1="500" y1="233.7" x2="830" y2="233.7" stroke="#d0d7de" stroke-width="1"/>
+<text x="492" y="237.7" font-size="11" text-anchor="end" fill="#57606a">10%</text>
+<line x1="500" y1="185.6" x2="830" y2="185.6" stroke="#d0d7de" stroke-width="1"/>
+<text x="492" y="189.6" font-size="11" text-anchor="end" fill="#57606a">15%</text>
+<line x1="500" y1="137.4" x2="830" y2="137.4" stroke="#d0d7de" stroke-width="1"/>
+<text x="492" y="141.4" font-size="11" text-anchor="end" fill="#57606a">20%</text>
+<line x1="500" y1="89.3" x2="830" y2="89.3" stroke="#d0d7de" stroke-width="1"/>
+<text x="492" y="93.3" font-size="11" text-anchor="end" fill="#57606a">25%</text>
+<line x1="500.0" y1="330" x2="500.0" y2="334" stroke="#57606a"/>
+<text x="500.0" y="348" font-size="11" text-anchor="middle" fill="#57606a">55</text>
+<line x1="582.5" y1="330" x2="582.5" y2="334" stroke="#57606a"/>
+<text x="582.5" y="348" font-size="11" text-anchor="middle" fill="#57606a">65</text>
+<line x1="665.0" y1="330" x2="665.0" y2="334" stroke="#57606a"/>
+<text x="665.0" y="348" font-size="11" text-anchor="middle" fill="#57606a">75</text>
+<line x1="747.5" y1="330" x2="747.5" y2="334" stroke="#57606a"/>
+<text x="747.5" y="348" font-size="11" text-anchor="middle" fill="#57606a">85</text>
+<line x1="830.0" y1="330" x2="830.0" y2="334" stroke="#57606a"/>
+<text x="830.0" y="348" font-size="11" text-anchor="middle" fill="#57606a">95</text>
+<line x1="500" y1="330" x2="830" y2="330" stroke="#57606a"/>
+<path d="M613.7,248.5 L631.9,242.2 L800.5,118.9" fill="none" stroke="#57606a" stroke-width="1.5" stroke-dasharray="5,4"/>
+<circle cx="613.7" cy="248.5" r="5.5" fill="#0969da"/>
+<text x="605.7" y="266.5" font-size="11.5" text-anchor="end" fill="#1f2328">KV-borrow 360 +8.46%</text>
+<circle cx="631.9" cy="242.2" r="5.5" fill="#8250df"/>
+<text x="639.9" y="258.2" font-size="11.5" text-anchor="start" fill="#1f2328">KV-borrow 512 +9.12%</text>
+<circle cx="800.5" cy="118.9" r="5.5" fill="#1a7f37"/>
+<text x="792.5" y="108.9" font-size="11.5" text-anchor="end" fill="#1f2328">perfect predictor +21.9%</text>
+<text x="460" y="372" font-size="12" text-anchor="middle" fill="#1f2328">recall@4 of the live hints on HS20-gate (%, against the reference router)</text>
+<text transform="translate(26,200) rotate(-90)" font-size="12" text-anchor="middle" fill="#1f2328">more decode tokens/s than demand loading (%)</text>
+<text x="90" y="390" font-size="11" fill="#57606a">Dots: measured (shadows: mean of 3 pairs; perfect predictor: 1 run). Dashed lines: interpolation within one host, not measurements.</text>
+<text x="90" y="406" font-size="11" fill="#57606a">Perfect predictor = replay of the engine's own routes, which agree with the reference router at 91.43% on HS20-gate (its x position).</text>
+</svg>

@@ -1,0 +1,101 @@
+From 70efc44fd16cf3987e812992e0a9646c21bea638 Mon Sep 17 00:00:00 2001
+From: Shadow-MoE authors <noreply@invalid>
+Date: Thu, 26 Nov 2026 22:14:22 -0600
+Subject: [PATCH] llama: live defaults (0016): live prefetch caps the prefetch
+ stream at 1 queued expert (LLAMA_MOE_CACHE_PREFETCH_INFLIGHT, explicit value
+ wins, 0 = no cap; replay unchanged) and a calibrated shadow gates at
+ P(selected) 0.5 when LLAMA_SHADOW_GATE is unset (uncalibrated: no gate, as
+ before)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-context.cpp   |  6 ++++++
+ src/llama-moe-cache.cpp | 19 +++++++++++++++----
+ 2 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5a286ed..edb353c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -186,6 +186,12 @@ struct llama_context::shadow_controller {
+                 ctrl->calib    = llama_shadow_calib::load(calib_env);
+                 sp.topk_logits = ctrl->calib->kind == llama_shadow_calib::score_kind::logit;
+             }
++            // default gate (0016): 0.5 on calibrated P(selected), the 4090's best live arm with the in-flight cap (+7.2%
++            // vs +6.2% at 0.6667; results/llamacpp/live_inflight_4090). Uncalibrated scores keep no gate (0).
++            if (const char * g = getenv("LLAMA_SHADOW_GATE"); !(g && *g) && ctrl->calib) {
++                ctrl->gate = 0.5f;
++                LLAMA_LOG_INFO("llama_shadow: gate = 0.5 on calibrated P(selected) (default; LLAMA_SHADOW_GATE to change)\n");
++            }
+ 
+             ctrl->shadow = llama_shadow::create(ctrl->gguf_path, sp);
+             auto * sh = ctrl->shadow.get();
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 8cedcb9..d64b2cb 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -944,7 +944,8 @@ struct llama_moe_cache::impl {
+     size_t prefetch_budget = 0;
+     // LLAMA_MOE_CACHE_PREFETCH_INFLIGHT=<K>: at each issue (lookup or pump call), at most K - (experts still queued on
+     // the device's prefetch stream) uploads are added, earliest target first; the rest are carried (live) or issued
+-    // again (replay) like the budget's. Needs 0013's event query. 0 (default): no cap
++    // again (replay) like the budget's. Needs 0013's event query. 0: no cap. Default (0016): 1 for live prefetch (the
++    // shadow's hints), 0 for replay
+     size_t prefetch_inflight = 0;
+     ggml_backend_cuda_event_query_t event_query = nullptr;
+     std::vector<int64_t> inflight_room; // per device, for the current issue call: uploads left under the cap, -1 = not asked
+@@ -1346,7 +1347,7 @@ struct llama_moe_cache::impl {
+         return true;
+     }
+ 
+-    bool init_prefetch_uploader(bool no_alloc, size_t lead_override = 0) {
++    bool init_prefetch_uploader(bool no_alloc, size_t lead_override = 0, bool live = false) {
+         if (no_alloc) {
+             return false;
+         }
+@@ -1384,6 +1385,12 @@ struct llama_moe_cache::impl {
+                 }
+             }
+         }
++        // live default (0016): a cap of 1 took the 4090's live gain from +2.2% to +6.2% at the same gate, and replay's
++        // from +10.0% to +13.1% (results/llamacpp/live_inflight_4090); replay keeps no cap unless asked, so its arms
++        // stay comparable with earlier runs
++        const bool inflight_default = live;
++        prefetch_inflight = inflight_default ? 1 : 0;
++        bool inflight_set = false;
+         if (const char * pk = getenv("LLAMA_MOE_CACHE_PREFETCH_INFLIGHT"); pk && *pk) {
+             char * end = nullptr;
+             const long value = std::strtol(pk, &end, 10);
+@@ -1391,6 +1398,7 @@ struct llama_moe_cache::impl {
+                 LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_INFLIGHT must be >= 0; ignored\n");
+             } else {
+                 prefetch_inflight = (size_t) value;
++                inflight_set = true;
+             }
+         }
+         if (const char * pg = getenv("LLAMA_MOE_CACHE_PREFETCH_GATE"); pg && *pg) {
+@@ -1431,8 +1439,11 @@ struct llama_moe_cache::impl {
+                 LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_INFLIGHT ignored (no CUDA event query; needs 0013)\n");
+                 prefetch_inflight = 0;
+             } else {
+-                LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = %zu experts queued on the prefetch stream at most\n", prefetch_inflight);
++                LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = %zu experts queued on the prefetch stream at most%s\n",
++                    prefetch_inflight, inflight_set ? "" : " (live default; LLAMA_MOE_CACHE_PREFETCH_INFLIGHT=0 for no cap)");
+             }
++        } else if (inflight_default) {
++            LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = 0 (no cap, set by LLAMA_MOE_CACHE_PREFETCH_INFLIGHT; live default is 1)\n");
+         }
+         if (prefetch_gate) {
+             if (std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.prefetch_backend && !d.demand_done; })) {
+@@ -1517,7 +1528,7 @@ struct llama_moe_cache::impl {
+                 return false;
+             }
+         }
+-        if (!init_prefetch_uploader(no_alloc_, cfg.lead)) {
++        if (!init_prefetch_uploader(no_alloc_, cfg.lead, /*live =*/ true)) {
+             return false;
+         }
+         llama_moe_hint_queue_config resolved = cfg;
+-- 
+2.43.0.windows.1
+
