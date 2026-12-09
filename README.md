@@ -57,9 +57,10 @@ Run the scripts from that same shell, or activate the venv again in a new one.
   the expert weights on the GPU. `RESIDENT=35.9 ./bench.sh` fills a headless 24 GB card instead (23.9 GB used; lower
   it if a display shares the GPU).
 - **What to expect:** it depends on the host. On the default book windows our main host measured **+7.64%** decode
-  and **+4.76%** end to end, and two others +4.27% / +2.58% and +22.76% / +15.41%. On our held-out windows
-  (`WINDOWS=hs20`: 16 windows of FineWeb-Edu text the shadow never trained on), +9.27% and +5.92% on the main host and
-  +3.52% / +0.56% on a busy one. The line `./bench.sh` prints has both.
+  and **+4.76%** end to end, and a busy shared host +4.27% / +2.58%. On our held-out windows (`WINDOWS=hs20`: 16
+  windows of FineWeb-Edu text the shadow never trained on), +9.27% and +5.92% on the main host and +3.52% / +0.56% on
+  the busy one. One more host gave +22.76% / +15.41% on the book, about three times the others; treat that as an
+  outlier we can't fully explain (see "Two more hosts" below). The line `./bench.sh` prints has both.
 - **Benchmark text:** by default, 16 windows of 1,024 tokens from the start of Jane Austen, *Pride and Prejudice*
   (1813), public domain, bundled in `bench/text/` and tokenized on your box with gpt-oss-120b's own vocabulary.
   `WINDOWS=hs20 ./bench.sh` runs on our held-out windows instead.
@@ -106,10 +107,13 @@ T-128 on the CPU runner against demand loading at **equal VRAM**, the build this
 | Host 5 | hs20 | **+3.52%** (+9.40, +2.56, −1.39) | **+0.56%** (+6.02, −0.56, −3.77) | 24.822 / 25.651 |
 | Host 6 | Book | **+22.76%** (+18.61, +24.61, +25.05) | **+15.41%** (+10.73, +16.86, +18.66) | 19.947 / 24.472 |
 
-- **Host 5:** AMD EPYC 7452, 13.6 CPUs of quota, 756 GiB RAM. Its hs20 pairs drifted: demand loading itself slowed
-  about 14% over that run, which points to other work on the shared host.
-- **Host 6:** AMD EPYC 7543, 12.75 CPUs of quota, 695 GiB RAM. Demand loading was slow there (24.47 ms/token on the
-  book, against 19.04 on host 4), so there were more misses to hide.
+- **Host 5:** RTX 4090 on PCIe gen 4 x16, AMD EPYC 7452, 13.6 CPUs of quota, 756 GiB RAM. Its hs20 pairs drifted:
+  demand loading itself slowed about 14% over that run, which points to other work on the shared host.
+- **Host 6, an outlier:** RTX 4090 on PCIe gen 4 x16, AMD EPYC 7543, 12.75 CPUs of quota, 695 GiB RAM, book windows
+  only. Its gain is about three times the main host's, and its three pairs agree (+18.6% to +25.1%). What we know:
+  demand loading was slow there (24.47 ms/token on the book, against 19.04 on host 4), so there were more misses to
+  hide, while the shadow arm ran at 19.95 ms/token. What we don't know is why demand loading was that slow on the same
+  card and PCIe link; we didn't profile the host's memory or PCIe throughput. Don't expect this number.
 - **The gain depends on the host.** On the book windows the three hosts measured +4.27%, +7.64% and +22.76% decode. It
   grows with how slowly demand loading brings experts in, and shrinks when the host's CPUs are busy with other work,
   since the shadow needs its threads on time. Run `./bench.sh` on yours.

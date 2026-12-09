@@ -49,8 +49,9 @@
   not delayed; the first ~9–18 tokens of a reply get no hints). End to end is a window's 512-token prompt plus all 128
   decode steps. 3 interleaved pairs each; logits identical to demand loading in every run. Main test host for this
   build: AMD EPYC 7763, a card listed as an RTX 4090 that reports 48 GB, with every cache sized for 24 GB. On two more
-  hosts, following the README, the book windows gave +4.27% and +22.76% decode (+2.58% and +15.41% end to end), and the
-  held-out windows +3.52% (+0.56%) on the first: the gain depends on the host. Before 0039,
+  hosts, following the README, the book windows gave +4.27% decode (+2.58% end to end) on a busy shared host and +22.76%
+  (+15.41%) on another, an outlier we can't fully explain (demand loading was slow there); the held-out windows gave
+  +3.52% (+0.56%) on the busy one. The gain depends on the host. Before 0039,
   decode only, three more 4090 hosts measured +9.4% to +10.4% (held-out), and two of them +7.9% to +8.7% (book). The baseline is
   on-demand expert loading through llama.cpp's GPU expert cache with the same VRAM, not stock llama.cpp CPU offload.
   Costs: 2–4 CPU threads (x86-64 with AVX2) and 326 MiB of RAM. Limits: batch 1, up to 1,024 positions (hints stop
