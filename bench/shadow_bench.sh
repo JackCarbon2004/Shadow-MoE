@@ -57,6 +57,7 @@ line="$line | logits $([ $bad = 0 ] && echo identical || echo DIFFERENT) | llama
 echo
 echo "$line" | tee "$OUT/line.txt"
 echo
-echo "Ours, T-128 on the CPU runner, RTX 4090, 3 pairs each, output identical, at 20% resident: decode tokens/s"
-echo "+9.27% (hs20 windows) and +7.64% (book), end to end +5.92% and +4.76%; with the whole card (35.9% resident)"
-echo "+5.67% decode, +3.16% end to end. Tell us yours: open a 'Benchmark result' issue on GitHub and paste the line above."
+echo "Ours on our main test host, T-128 on the CPU runner, RTX 4090, 3 pairs each, output identical, at 20% resident:"
+echo "decode tokens/s +9.27% (hs20 windows) and +7.64% (book), end to end +5.92% and +4.76%; with the whole card"
+echo "(35.9% resident) +5.67% decode, +3.16% end to end. The gain varies a lot by host (see the README), so the line"
+echo "above is the number for your machine. Tell us yours: open a 'Benchmark result' issue on GitHub and paste it."

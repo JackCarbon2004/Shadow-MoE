@@ -50,7 +50,9 @@ Run the scripts from that same shell, or activate the venv again in a new one.
 - **On a desktop,** leave the shadow its threads: `THREADS=$(( $(nproc) - 4 )) ./bench.sh`.
 - **The first run does the setup:**
   - builds our llama.cpp fork (upstream `2392423` + 23 patches) with CUDA, about 10 minutes, quietly (logs in `work/`);
-  - downloads gpt-oss-120b's MXFP4 GGUF (63.4 GB) from ggml-org;
+  - downloads gpt-oss-120b's MXFP4 GGUF (63.4 GB) from ggml-org. Hugging Face throttles large anonymous downloads,
+    especially from shared cloud IPs (HTTP 429). If that happens, log in with a free account first: `hf auth login`
+    (or set `HF_TOKEN`), then run `./bench.sh` again;
   - downloads the shadow (372 MB) from [Carbon04/Shadow-MoE](https://huggingface.co/Carbon04/Shadow-MoE), then
     checks its sha256.
 - **Defaults:** T-128 (`kv-borrow-128`), the 128-wide KV-borrow shadow, on the CPU runner with 4 threads (`SHADOW_THREADS`), and 20% of
