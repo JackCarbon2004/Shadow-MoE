@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for running `./bench.sh`. We measured one RTX 4090; every other box helps.
+        Thanks for running `./bench.sh`. We measured RTX 4090s in EPYC servers; every other box helps, desktops especially.
         Please paste the line exactly as printed: it carries the card, PCIe link, VRAM, RAM, CPU, % resident,
-        both decode times, the paired change in decode tokens/s and the logits check.
+        both decode times, the paired change in decode tokens/s and end to end, and the logits check.
   - type: input
     id: card
     attributes:
@@ -43,7 +43,7 @@ body:
     id: settings
     attributes:
       label: Settings you changed (if any)
-      placeholder: "RESIDENT=30, SHADOW=512, WINDOWS=hs20, THREADS=16, ..."
+      placeholder: "RESIDENT=35.9, SHADOW=f128, WINDOWS=hs20, THREADS=12, SHADOW_THREADS=2, ..."
   - type: input
     id: system
     attributes:

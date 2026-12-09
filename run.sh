@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Run gpt-oss-120b in llama.cpp with the KV-borrow shadow prefetching experts. Builds and downloads on first use.
+# The default shadow is T-128 on the CPU runner: it runs on SHADOW_THREADS (4) host threads and uses no VRAM.
 #   ./run.sh "Explain PCIe in one paragraph."
 #   N=512 RESIDENT=30 ./run.sh "..."      # tokens to generate; % of expert bytes kept on the GPU (default 20)
 #   SHADOW=off ./run.sh "..."             # the same run with demand loading only, to compare
 #   TEMP=0 ./run.sh "..."                 # greedy sampling: the text must be identical with SHADOW=off
-#   SHADOW=512 WITH_512=1 ./run.sh "..."  # the width-512 KV-borrow shadow instead of the 360
+#   SHADOW=128gpu ./run.sh "..."          # T-128 Q4_0 on the GPU instead (for a box without spare CPU threads)
+#   SHADOW=f128 ./run.sh "..."            # the token-only 128 on the CPU runner (T-128 without the KV borrow)
+#   SHADOW=360 ./run.sh "..."             # drop 1's KV-borrow 360 on the GPU (experimental; or SHADOW=512)
 #
 # Limits (README, "Limits"): a single prompt, no chat loop; the shadow covers the first 1,024 positions of prompt +
 # output, then hints stop and decoding goes on with demand loading (the output is unaffected either way).
@@ -13,15 +16,11 @@ source "$(dirname "$0")/bench/common.sh"
 PROMPT=${1:-"Explain in one paragraph why a mixture-of-experts model can run with most experts in system RAM."}
 N=${N:-256}
 SAMPLING=(); [ -n "${TEMP:-}" ] && SAMPLING=(--temp "$TEMP")
-SHADOW=${SHADOW:-360}
+SHADOW=${SHADOW:-128}
+shadow_spec "$SHADOW"
 
-[ -x "$BIN/llama-completion" ] || "$ROOT/bench/build.sh"
-case "$SHADOW" in
-  360) SG=$KVB360 ;;
-  512) SG=$KVB512 ;;
-  off) SG= ;;
-  *) die "SHADOW must be 360, 512 or off" ;;
-esac
+need_python
+need_engine
 { [ -n "$(target_gguf)" ] && { [ -z "$SG" ] || [ -s "$SG" ]; }; } || "$ROOT/bench/fetch.sh" run
 
 TARGET=$(target_gguf)
@@ -31,7 +30,7 @@ read -r EXPERT_MIB MIB <<< "$(cache_mib "$TARGET")"
 ENVS=()
 if [ -n "$SG" ]; then
   # shellcheck disable=SC2206
-  ENVS=(LLAMA_SHADOW_GGUF="$SG" $PUMP_ENV)
+  ENVS=(LLAMA_SHADOW_GGUF="$SG" $SENV)
 fi
 log "shadow: ${SG:-off}; expert cache $MIB of $EXPERT_MIB MiB ($RESIDENT%); env: ${ENVS[*]:-none}"
 # llama-completion hides libllama's INFO lines by default, and the shadow reports itself at INFO. So log everything (-v)
@@ -48,7 +47,8 @@ if [ -z "$SG" ]; then
   echo "Shadow-MoE: shadow off (demand loading)${ev:+; decode $ev ms/token}; full log: $RUNLOG" >&2
 elif grep -aq "llama_shadow: enabled from" "$RUNLOG" 2> /dev/null; then
   if grep -aq "pump: on" "$RUNLOG"; then pump=on; else pump=off; fi
-  echo "Shadow-MoE: shadow on ($(basename "$SG")), pump $pump${ev:+; decode $ev ms/token}; full log: $RUNLOG" >&2
+  where=GPU; grep -aq "llama_shadow: CPU runner (LLAMA_SHADOW_CPU)" "$RUNLOG" && where="CPU runner, $(echo "$SENV" | sed -n 's/.*LLAMA_SHADOW_THREADS=\([0-9]*\).*/\1/p') threads"
+  echo "Shadow-MoE: shadow on ($(basename "$SG"), $where), pump $pump${ev:+; decode $ev ms/token}; full log: $RUNLOG" >&2
   grep -a "llama_shadow: disabled live hints" "$RUNLOG" >&2 || true
 else
   echo "Shadow-MoE: WARNING: the shadow was requested but did not start; see $RUNLOG" >&2

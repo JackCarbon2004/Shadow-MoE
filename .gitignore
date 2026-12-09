@@ -1,4 +1,3 @@
 work/
 __pycache__/
-# internal release material lives outside this repo; never add it here
 release/

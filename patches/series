@@ -14,3 +14,10 @@
 0030-moe-cache-pump.patch
 0031-kvb-norm-fold.patch
 0032-rope-yarn-truncate.patch
+0033-gptoss-shadow-pad-quant.patch
+0034-shadow-cpu-experts.patch
+0035-shadow-cpu-runner.patch
+0036-shadow-prepump.patch
+0037-shadow-cpu-memory.patch
+0038-shadow-cpu-prefill-read.patch
+0039-shadow-cpu-prefill-async.patch

@@ -1,0 +1,251 @@
+From 6842009b4b3cb345f85cc2e181250fd0a80b177a Mon Sep 17 00:00:00 2001
+From: JackCarbon2004 <156649543+JackCarbon2004@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:05:25 -0800
+Subject: [PATCH] llama: padded-width gptoss_shadow for block quantization
+ (0033)
+
+A gptoss_shadow 360 wide cannot be quantized: every matrix that reads the residual stream has rows of 360, and ggml's
+block types need rows of 32 (Q8_0, Q4_0) or 256 (K-quants), so llama-quantize falls back to F16 for all of them.
+
+- loader: the input width of those matrices (attn_q/k/v/output, ffn_gate_inp, ffn_up_exps, kvb_q) is read from
+  blk.0.attn_q.weight's shape (n_embd, or a padded width below n_embd + 256); the expert hidden width from
+  ffn_up_exps as before. A GGUF exported with gptoss_shadow_gguf.py --pad-to 32 (360 -> 384) holds zero columns there.
+- graph: when padded, the normed activations (attention, router + experts, borrow query) and the heads' output are
+  zero-padded (ggml_pad) before their projections; unpadded shadows build the same graph as before. Exact: the padded
+  lanes meet zero weights, and GELU(0) = 0 keeps the padded expert lanes zero.
+- llama_shadow: the borrow LayerNorm fold handles a padded query projection (the padded columns stay zero).
+- llama-quant: gptoss_shadow keeps kvb_q (so the fold still applies) and token_embd (host memory) as exported.
+- llama-shadow-kvb: the JSON reports the median and mean one-token shadow eval time (after 16 warm-up steps).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-quant.cpp             |  6 ++++
+ src/llama-shadow.cpp            |  7 +++--
+ src/models/gptoss-shadow.cpp    | 52 ++++++++++++++++++++++++---------
+ tools/shadow-kvb/shadow-kvb.cpp | 15 +++++++++-
+ 4 files changed, 62 insertions(+), 18 deletions(-)
+
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 6553301..a9d3177 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -337,6 +337,12 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+     if (arch == LLM_ARCH_INKLING2_SHADOW) {
+         quantize &= name.rfind("anchor.", 0) == std::string::npos;
+     }
++    // gptoss_shadow (0033): the borrow's query projection stays F16 so llama_shadow can fold the borrow LayerNorm into it,
++    // and the token embedding (host memory, read by get_rows; its rows are the unpadded width) stays as exported
++    if (arch == LLM_ARCH_GPTOSS_SHADOW) {
++        quantize &= name.find("kvb_q.weight") == std::string::npos;
++        quantize &= name != LLM_TN(arch)(LLM_TENSOR_TOKEN_EMBD, "weight");
++    }
+ 
+     // zaya1: the top-1 router and the grouped conv kernels stay F32
+     if (arch == LLM_ARCH_ZAYA1) {
+diff --git a/src/llama-shadow.cpp b/src/llama-shadow.cpp
+index c98467c..22fb96f 100644
+--- a/src/llama-shadow.cpp
++++ b/src/llama-shadow.cpp
+@@ -594,12 +594,13 @@ struct llama_shadow::impl {
+             read_f32(b.norm, g);
+             read_f32(b.norm_b, beta);
+             read_f32(b.bq, bq);
+-            const int64_t W = b.wq->ne[0], Q = b.wq->ne[1];
+-            GGML_ASSERT((int64_t) g.size() == W && (int64_t) beta.size() == W && (int64_t) bq.size() == Q);
++            // a padded shadow (0033) stores Wq with zero columns past the norm's width: those stay zero
++            const int64_t W = b.wq->ne[0], Q = b.wq->ne[1], Wn = (int64_t) g.size();
++            GGML_ASSERT(Wn <= W && (int64_t) beta.size() == Wn && (int64_t) bq.size() == Q);
+             for (int64_t j = 0; j < Q; ++j) {
+                 double acc = bq[j];
+                 float * row = wq.data() + j * W;
+-                for (int64_t i = 0; i < W; ++i) {
++                for (int64_t i = 0; i < Wn; ++i) {
+                     acc += (double) row[i] * (double) beta[i];
+                     row[i] = (float) ((double) row[i] * (double) g[i]);
+                 }
+diff --git a/src/models/gptoss-shadow.cpp b/src/models/gptoss-shadow.cpp
+index 389c0c5..37e020a 100644
+--- a/src/models/gptoss-shadow.cpp
++++ b/src/models/gptoss-shadow.cpp
+@@ -55,6 +55,16 @@ void llama_model_gptoss_shadow::load_arch_hparams(llama_model_loader & ml) {
+     if (const ggml_tensor * up0 = ml.get_tensor_meta("blk.0.ffn_up_exps.weight")) {
+         n_ff_exp = (uint32_t) up0->ne[1];
+     }
++    // padded input width (0033): a GGUF exported with --pad-to stores every matrix that reads the residual stream with
++    // zero columns from n_embd up to n_in (and the expert hidden width padded the same way), so block quantizations
++    // (Q8_0 / Q4_0: rows of 32) fit a width such as 360; the graph pads the activations to match. Unpadded: n_in = n_embd
++    if (const ggml_tensor * q0 = ml.get_tensor_meta("blk.0.attn_q.weight")) {
++        const int64_t n_in = q0->ne[0];
++        if (n_in < (int64_t) hparams.n_embd || n_in >= (int64_t) hparams.n_embd + 256 || n_ff_exp < hparams.n_embd) {
++            throw std::runtime_error(format("gptoss_shadow: invalid padded width %lld (n_embd %u, expert hidden %u)",
++                    (long long) n_in, hparams.n_embd, n_ff_exp));
++        }
++    }
+     for (int i = 0; i < n_phys; ++i) {
+         hparams.n_ff_exp_arr[i] = n_ff_exp;
+     }
+@@ -89,9 +99,15 @@ void llama_model_gptoss_shadow::load_arch_hparams(llama_model_loader & ml) {
+     type = LLM_TYPE_UNKNOWN;
+ }
+ 
+-void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader &) {
++void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader & ml) {
+     LLAMA_LOAD_LOCALS;
+ 
++    // input width of the matrices that read the residual stream: n_embd, or the padded width (0033)
++    int64_t n_in = n_embd;
++    if (const ggml_tensor * q0 = ml.get_tensor_meta("blk.0.attn_q.weight")) {
++        n_in = q0->ne[0];
++    }
++
+     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, (int64_t) n_vocab}, 0);
+     pos_embd = create_tensor(tn(LLM_TENSOR_POS_EMBD,   "weight"), {n_embd, n_ctx_train},       0);
+ 
+@@ -99,18 +115,18 @@ void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader &) {
+         auto & layer = layers[i];
+         const int64_t n_ff_exp = hparams.n_ff_exp(i);
+ 
+-        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd}, 0);
+-        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd}, 0);
+-        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd}, 0);
+-        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
++        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_in, n_embd}, 0);
++        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_in, n_embd}, 0);
++        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_in, n_embd}, 0);
++        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_in, n_embd}, 0);
+ 
+         layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+         layer.attn_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "bias",   i), {n_embd}, 0);
+         layer.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM,  "weight", i), {n_embd}, 0);
+         layer.ffn_norm_b  = create_tensor(tn(LLM_TENSOR_FFN_NORM,  "bias",   i), {n_embd}, 0);
+ 
+-        layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_embd, n_expert},           0);
+-        layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
++        layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_in, n_expert},             0);
++        layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_in, n_ff_exp, n_expert},   0);
+         layer.ffn_up_exps_b   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "bias",   i), {n_ff_exp, n_expert},         0);
+         layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+         layer.ffn_down_exps_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "bias",   i), {n_embd, n_expert},           0);
+@@ -123,7 +139,7 @@ void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader &) {
+             auto & b = kvb[i];
+             b.norm   = create_tensor(tn(LLM_TENSOR_KVB_NORM,  "weight", i), {n_embd},      0);
+             b.norm_b = create_tensor(tn(LLM_TENSOR_KVB_NORM,  "bias",   i), {n_embd},      0);
+-            b.wq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "weight", i), {n_embd, n_q}, 0);
++            b.wq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "weight", i), {n_in, n_q},   0);
+             b.bq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "bias",   i), {n_q},         0);
+             b.wo     = create_tensor(tn(LLM_TENSOR_KVB_OUT,   "weight", i), {n_q, n_embd}, 0);
+             b.bo     = create_tensor(tn(LLM_TENSOR_KVB_OUT,   "bias",   i), {n_embd},      0);
+@@ -243,6 +259,11 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
+         cur = ggml_mul(ctx0, cur, as_f32(w));
+         return ggml_add(ctx0, cur, as_f32(b));
+     };
++    // padded input width (0033): zero-pad an activation [n_embd, ...] to the weights' input width (a no-op unpadded)
++    const int64_t n_in = model.layers[0].wq->ne[0];
++    auto pad_in = [&](ggml_tensor * x) -> ggml_tensor * {
++        return n_in == n_embd ? x : ggml_pad(ctx0, x, (int) (n_in - n_embd), 0, 0, 0);
++    };
+     auto concat_tree = [&](std::vector<ggml_tensor *> items) -> ggml_tensor * {
+         GGML_ASSERT(!items.empty());
+         while (items.size() > 1) {
+@@ -293,9 +314,9 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
+         ggml_tensor * q;
+         if (b.wq_fold) {
+             // Wq(g * n + beta) + bq = (Wq diag(g)) n + (Wq beta + bq): the LayerNorm's affine is in the folded weights
+-            q = ggml_add(ctx0, shadow_mm(b.wq_fold, ggml_norm(ctx0, x, hparams.f_norm_eps)), b.bq_fold);   // [H*D, T]
++            q = ggml_add(ctx0, shadow_mm(b.wq_fold, pad_in(ggml_norm(ctx0, x, hparams.f_norm_eps))), b.bq_fold);   // [H*D, T]
+         } else {
+-            ggml_tensor * xn = layer_norm(x, b.norm, b.norm_b);
++            ggml_tensor * xn = pad_in(layer_norm(x, b.norm, b.norm_b));
+             q = ggml_add(ctx0, shadow_mm(b.wq, xn), as_f32(b.bq));                         // [H*D, T]
+         }
+         q = ggml_reshape_3d(ctx0, q, D, H, n_tokens);
+@@ -386,14 +407,17 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
+         const auto & layer = model.layers[il];
+ 
+         // x = x + attn(LN1(x)): q, k, v from one normed input, n_head heads, scale 1/sqrt(head_dim), causal
+-        ggml_tensor * xn   = layer_norm(cur, layer.attn_norm, layer.attn_norm_b);
++        ggml_tensor * xn   = pad_in(layer_norm(cur, layer.attn_norm, layer.attn_norm_b));
+         ggml_tensor * Qcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wq, xn), n_embd_head_k, n_head,    n_tokens);
+         ggml_tensor * Kcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wk, xn), n_embd_head_k, n_head_kv, n_tokens);
+         ggml_tensor * Vcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wv, xn), n_embd_head_v, n_head_kv, n_tokens);
+         ggml_tensor * delta = build_attn(inp_attn,
+-                layer.wo, nullptr, nullptr,
++                n_in == n_embd ? layer.wo : nullptr, nullptr, nullptr,
+                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
+                 1.0f / sqrtf((float) n_embd_head_k), il);
++        if (n_in != n_embd) {   // padded: the heads' output [n_embd, T] is padded before the output projection
++            delta = build_lora_mm(layer.wo, pad_in(delta));
++        }
+         if (exact_f32 && delta->op == GGML_OP_MUL_MAT) {
+             ggml_prec_set_acc(delta, GGML_PREC_F32);
+         }
+@@ -404,7 +428,7 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
+         }
+ 
+         // h = LN2(x); router logits; the shadow's own tiny experts on its own top-k
+-        ggml_tensor * h      = layer_norm(cur, layer.ffn_norm, layer.ffn_norm_b);
++        ggml_tensor * h      = pad_in(layer_norm(cur, layer.ffn_norm, layer.ffn_norm_b));   // [n_in, T]
+         ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, h);   // [E, T], F32 acc via expert_router_f32
+         cb(logits, "shadow_route_logits", il);
+ 
+@@ -413,7 +437,7 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
+         ggml_tensor * weights = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, top_logits, n_expert_used, n_tokens));
+         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+ 
+-        ggml_tensor * h3 = ggml_reshape_3d(ctx0, h, n_embd, 1, n_tokens);
++        ggml_tensor * h3 = ggml_reshape_3d(ctx0, h, n_in, 1, n_tokens);
+         ggml_tensor * up = shadow_mm_id(layer.ffn_up_exps, h3, selected);
+         up = ggml_add_id(ctx0, up, as_f32(layer.ffn_up_exps_b), selected);
+         up = ggml_gelu_erf(ctx0, up);
+diff --git a/tools/shadow-kvb/shadow-kvb.cpp b/tools/shadow-kvb/shadow-kvb.cpp
+index 7aa6018..02d0c8b 100644
+--- a/tools/shadow-kvb/shadow-kvb.cpp
++++ b/tools/shadow-kvb/shadow-kvb.cpp
+@@ -21,6 +21,7 @@
+ #include "ggml.h"
+ #include "ggml-backend.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -172,15 +173,18 @@ int main(int argc, char ** argv) {
+         n_kv_seen.push_back(r);
+     };
+ 
++    std::vector<double> eval_ms;   // steps: wall time of each one-token shadow eval (0033: quantized-shadow timing)
+     if (mode == "steps") {
+         for (int s = 0; s < n; ++s) {
+             llama_kvb_snapshot(ctx, link.caches);
+             record_nkv();
+             llama_pos p = s;
++            const int64_t t0 = ggml_time_us();
+             if (!shadow->eval(&tokens[s], &p, 1, so)) {
+                 fprintf(stderr, "shadow eval failed at %d\n", s);
+                 return 1;
+             }
++            eval_ms.push_back((ggml_time_us() - t0) / 1000.0);
+             keep(s, 1);
+             if (s == 0 || getenv("KVB_TRACE")) {
+                 fprintf(stderr, "step %d ok\n", s);
+@@ -298,7 +302,16 @@ int main(int argc, char ** argv) {
+         for (size_t c = 0; c < n_kv_seen.back().size(); ++c) {
+             fprintf(f, "%s%u", c ? ", " : "", n_kv_seen.back()[c]);
+         }
+-        fprintf(f, "], \"evals\": %zu, \"graph_builds\": %zu}\n", n_kv_seen.size(), shadow->last_eval_profile().n_builds);
++        double med = 0.0, mean = 0.0;
++        if (eval_ms.size() > 16) {   // after 16 warm-up steps
++            std::vector<double> e(eval_ms.begin() + 16, eval_ms.end());
++            for (double x : e) { mean += x; }
++            mean /= (double) e.size();
++            std::sort(e.begin(), e.end());
++            med = e[e.size() / 2];
++        }
++        fprintf(f, "], \"evals\": %zu, \"graph_builds\": %zu, \"eval_ms_median\": %.4f, \"eval_ms_mean\": %.4f}\n",
++                n_kv_seen.size(), shadow->last_eval_profile().n_builds, med, mean);
+         fclose(f);
+     }
+     fprintf(stderr, "wrote %s.{logits.f32, kv.f32, json}: n = %d, %d layers, %d experts, mode %s, graph builds %zu\n",
+-- 
+2.43.0.windows.1
+

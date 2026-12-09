@@ -68,8 +68,10 @@ pb = [(m["kv-borrow-360"]["recall_hs20"], b360["tokps_pct"], f'KV-borrow 360 +{b
 
 s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
      f'font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" '
-     f'aria-label="Recall to speed, two hosts, separate panels">',
-     f'<rect width="{W}" height="{H}" fill="#ffffff"/>']
+     f'aria-label="Drop 1, superseded: recall to speed, two hosts, separate panels, both arms at 20%, not equal VRAM">',
+     f'<rect width="{W}" height="{H}" fill="#ffffff"/>',
+     f'<text x="{W - 12}" y="16" font-size="11" font-weight="600" text-anchor="end" fill="#cf222e">'
+     f'Drop 1 (superseded): GPU shadows, both arms at 20% resident, NOT equal VRAM</text>']
 s += panel(X0S[0], "Host A (E2)", f'demand {A["demand_ms"]:.3f} ms/token', pa)
 s += panel(X0S[1], "Host B (E3), not comparable with A", f'demand {B["demand_ms"]:.3f} ms/token', pb)
 s.append(f'<text x="{(X0S[0] + X0S[1] + PW) / 2:.0f}" y="{Y0 + PH + 42}" font-size="12" text-anchor="middle" fill="{INK}">'

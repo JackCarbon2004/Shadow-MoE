@@ -30,60 +30,44 @@
 <body>
 <main>
   <h1>Shadow-MoE: forecasting gpt-oss-120b's expert picks so llama.cpp can prefetch them</h1>
-  <p class="lede"><b>Mild, preliminary speedups: about 7–9.5% more decode tokens/s across our runs, on a modified llama.cpp, on one RTX 4090 at a time.</b> A small shadow model mirrors gpt-oss-120b's structure and predicts its expert selections in advance, so
-    experts can start crossing PCIe early. No speculative decoding, no quantization beyond gpt-oss-120b's own released
-    MXFP4 weights. Outputs unchanged: logits identical to demand loading in every timed run. Against on-demand expert
-    loading with 20% of expert weights in VRAM, not stock llama.cpp offload. One 4090, batch 1, contexts of at most
-    1,024 tokens, in our benchmark program; server support is next.</p>
-  <p class="lede"><b>Next:</b> results on Inkling 2 Mini, an open-weights MoE, are coming soon.</p>
+  <p class="lede"><b>5–6% faster end to end and 8–9% more decode tokens/s at equal VRAM with a 20% expert cache on our
+  main test host; about 3% and 6% using the whole card. On two more hosts the same build measured +0.6% to +15% end to
+  end and +3.5% to +23% in decode: the gain depends on the host. gpt-oss-120b on a modified llama.cpp, one RTX 4090, batch 1, a 512-token prompt and a
+  128-token reply, output identical.</b> A small shadow model mirrors gpt-oss-120b's structure (36 layers, 128 wide,
+  about 0.16% of the parameters), predicts its expert selections in advance on spare CPU threads, and llama.cpp copies
+  those experts to the GPU before they're needed. The shadow keeps 2 MiB on the GPU, so demand loading gets the same
+  expert cache.</p>
 
-  <h2>The ladder</h2>
-  <p>RTX 4090, gpt-oss-120b, 20% of expert weights on the GPU, batch 1, host A (experiment E2). Decode tokens/s
-    relative to demand loading on the same box, mean of 3 pairs; the raw measure, ms per token, is beside it.</p>
+  <h2>Results at equal VRAM (T-128 on the CPU runner)</h2>
   <div class="wrap"><table>
-    <tr><th>Arm</th><th class="num">ms per token</th><th class="num">Decode tokens/s vs demand</th></tr>
-    <tr><td>Demand loading: llama.cpp's GPU expert cache, misses loaded on demand, no hints</td>
-        <td class="num">21.583 ms</td><td class="num">—</td></tr>
-    <tr><td>Token-only shadow (width 360)</td><td class="num">19.968 ms</td><td class="num"><b>+8.08%</b></td></tr>
-    <tr><td>KV-borrow shadow (width 360): also reads the target's KV cache</td>
-        <td class="num">19.705 ms</td><td class="num"><b>+9.53%</b></td></tr>
-    <tr><td>Perfect predictor: replays the engine's own routes (1 run)</td>
-        <td class="num">17.261 ms</td><td class="num"><b>+25.2%</b></td></tr>
+    <tr><th>Setting</th><th class="num">ms/token (shadow vs demand)</th><th class="num">Decode tokens/s</th><th class="num">End to end</th></tr>
+    <tr><td>Held-out windows, 20% of the experts cached</td><td class="num">19.610 vs 21.427</td><td class="num"><b>+9.27%</b></td><td class="num"><b>+5.92%</b></td></tr>
+    <tr><td>Book windows (the kit's default), 20% cached</td><td class="num">17.691 vs 19.041</td><td class="num"><b>+7.64%</b></td><td class="num"><b>+4.76%</b></td></tr>
+    <tr><td>Held-out windows, the whole card (35.9% cached)</td><td class="num">11.833 vs 12.504</td><td class="num"><b>+5.67%</b></td><td class="num"><b>+3.16%</b></td></tr>
   </table></div>
-  <p class="note">The KV-borrow shadow's edge over the token-only shadow is <b>AMBIGUOUS</b>: 1.3% faster, against a
-    2% bar set before the run. One card, one seed, batch 1.</p>
+  <p class="note">The shipped build (patch 0039: the shadow reads the prompt in the background, so the first token is
+  not delayed; the first ~9–18 tokens of a reply get no hints). End to end is a window's 512-token prompt plus all 128
+  decode steps. 3 interleaved pairs each; logits identical to demand loading in every run. Main test host for this
+  build: AMD EPYC 7763, a card listed as an RTX 4090 that reports 48 GB, with every cache sized for 24 GB. On two more
+  hosts, following the README, the book windows gave +4.27% and +22.76% decode (+2.58% and +15.41% end to end), and the
+  held-out windows +3.52% (+0.56%) on the first: the gain depends on the host. Before 0039,
+  decode only, three more 4090 hosts measured +9.4% to +10.4% (held-out), and two of them +7.9% to +8.7% (book). The baseline is
+  on-demand expert loading through llama.cpp's GPU expert cache with the same VRAM, not stock llama.cpp CPU offload.
+  Costs: 2–4 CPU threads (x86-64 with AVX2) and 326 MiB of RAM. Limits: batch 1, up to 1,024 positions (hints stop
+  past that), single-prompt completion and the benchmark harness only (server support is next).</p>
 
-  <h2>Recall to speed</h2>
-  <img src="curve.svg" alt="Two panels, one per host, decode tokens/s gained over demand loading against recall. Host A: token-only shadow at recall 61.68 and +8.08%, KV-borrow 360 at 68.78 and +9.53%, perfect predictor at 91.43 and +25.2%. Host B: KV-borrow 360 at 68.78 and +8.46%, KV-borrow 512 at 70.99 and +9.12%, perfect predictor at 91.43 and +21.9%." width="860" height="420">
-  <p class="note">Dots are measurements. Dashed lines are interpolations within one host, and no line crosses hosts:
-    host B is about 11% slower at demand, so its percentages are not comparable with host A's. The y axis is decode
-    tokens/s relative to demand loading. Recall is on
-    HS20-gate: 16 held-out windows, positions 511–638, all 36 layers, top-4 against the reference router.</p>
-
-  <h2>Models</h2>
-  <div class="wrap"><table>
-    <tr><th>Model</th><th class="num">Recall@4, HS20-gate</th><th>Decode tokens/s vs demand</th>
-        <th>Card</th><th class="num">% resident</th><th>Host</th><th>Repro</th></tr>
-    <tr><td>Token-only shadow, width 360 (1.29B)</td><td class="num">61.68</td>
-        <td><b>+8.08%</b> (19.968 against 21.583 ms/token; perfect predictor +25.2%, 1 run)</td>
-        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>bench/build.sh &amp;&amp; bench/fetch.sh repro &amp;&amp; bench/repro_e2.sh</code></td></tr>
-    <tr><td>KV-borrow shadow, width 360 (1.30B, 1.117% of the target)</td><td class="num">68.78</td>
-        <td><b>+9.53%</b> (19.705 against 21.583 ms/token; perfect predictor +25.2%, 1 run)</td>
-        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td>A (E2)</td><td><code>WINDOWS=hs20 ./bench.sh</code></td></tr>
-    <tr><td>KV-borrow shadow, width 512 (2.58B, 2.212% of the target)</td><td class="num">70.99</td>
-        <td><b>+9.12%</b> (22.006 against 24.013 ms/token; perfect predictor +21.9%, 1 run)</td>
-        <td>RTX 4090, PCIe gen 4</td><td class="num">20%</td><td><b>B (E3)</b></td>
-        <td><code>SHADOW=512 WITH_512=1 WINDOWS=hs20 ./bench.sh</code></td></tr>
-  </table></div>
-  <p class="note">The width-512 row was measured on a different host. There, the width-360 KV-borrow shadow measured
-    +8.46%, and the 512 was 0.60% faster in 3 of 3 pairs, under a 1% bar: AMBIGUOUS.</p>
+  <h2>Drop 1, superseded</h2>
+  <p>Drop 1 (2026-12-07) ran 360- and 512-wide shadows on the GPU and reported +7 to +9.5%, with both arms at 20% of the
+  experts. Given the shadow's 2.5 GB as more expert cache, demand loading was faster (the F16 360: −9.11% and −9.93%).
+  Moving the shadow to the CPU is what fixed it. The drop-1 files stay on the weights repo to experiment with.</p>
+  <img src="curve.svg" alt="Drop 1, superseded: recall against decode tokens/s gained, two hosts, both arms at 20% resident, not equal VRAM." width="860" height="450">
 
   <footer>
     Try it: <code>./bench.sh</code> benchmarks your box and prints one line;
     <a href="https://github.com/JackCarbon2004/Shadow-MoE/issues/new?template=benchmark-result.yml">share it here</a>. Weights:
     <a href="https://huggingface.co/Carbon04/Shadow-MoE">huggingface.co/Carbon04/Shadow-MoE</a>. Code, the llama.cpp fork
-    (upstream <code>2392423</code> + 16 patches), weights and caveats: <a href="https://github.com/JackCarbon2004/Shadow-MoE">github.com/JackCarbon2004/Shadow-MoE</a>.
-    Measured on RTX 4090s (a fresh-clone check gave +7.00% on our windows, +8.30% on the bundled book); tell us yours.
+    (upstream <code>2392423</code> + 23 patches), weights and caveats: <a href="https://github.com/JackCarbon2004/Shadow-MoE">github.com/JackCarbon2004/Shadow-MoE</a>.
+    Measured on RTX 4090s in EPYC servers; desktops especially, tell us yours.
   </footer>
 </main>
 </body>

@@ -1,159 +1,642 @@
 {
-  "_about": "Every number on the page, the curve and the README comes from this file. SOURCES.md names the readout behind each one.",
-  "metric": "decode tokens/s relative to demand loading, derived as demand ms/token / arm ms/token - 1 for each pair (paired by repeat), mean of the pairs; the raw measure is decode time per token (ms/token), teacher-forced, batch 1",
-  "recall_set": {
-    "name": "HS20-gate",
-    "description": "16 held-out windows of trace shard 20 (gpt-oss-120b routing), positions 511-638, all 36 layers: 73,728 (position, layer) lookups. Recall@4 of the live hints against the Hugging Face reference router's top-4."
+ "_about": "Every number on the page, the curve and the README comes from this file. SOURCES.md names the readout behind each one. Drop 2's numbers are under drop2_cpu_runner; the rest is drop 1 (shadows on the GPU, both arms at 20%, not equal VRAM).",
+ "metric": "decode tokens/s relative to demand loading, derived as demand ms/token / arm ms/token - 1 for each pair (paired by repeat), mean of the pairs; the raw measure is decode time per token (ms/token), teacher-forced, batch 1",
+ "recall_set": {
+  "name": "HS20-gate",
+  "description": "16 held-out windows of trace shard 20 (gpt-oss-120b routing), positions 511-638, all 36 layers: 73,728 (position, layer) lookups. Recall@4 of the live hints against the Hugging Face reference router's top-4."
+ },
+ "setup": {
+  "target": "gpt-oss-120b, ggml-org MXFP4 GGUF",
+  "card": "RTX 4090 24 GB, PCIe gen 4 x16",
+  "resident": "20% of expert bytes in the GPU expert cache",
+  "baseline": "demand: the same build with no hints; llama.cpp's GPU expert cache (--moe-cache-mib) loads each miss on demand",
+  "transport": "demand-first pump: lead 36 layers, at most 3 experts queued or in flight, hints released in 6 chunks",
+  "windows": "16 fresh held-out windows, prompt 512 + 128 teacher-forced tokens each",
+  "batch": 1,
+  "seeds": "one seed per shadow",
+  "pairs": 3
+ },
+ "hosts": {
+  "A": {
+   "experiment": "E2",
+   "cpu": "AMD EPYC 7452, 10 threads of CPU quota",
+   "ram_gb_reported": 503,
+   "demand_ms": 21.583,
+   "oracle_pump_pct": -20.1,
+   "oracle_pump_ms": 17.261,
+   "oracle_pump_tokps_pct": 25.2
   },
-  "setup": {
-    "target": "gpt-oss-120b, ggml-org MXFP4 GGUF",
-    "card": "RTX 4090 24 GB, PCIe gen 4 x16",
-    "resident": "20% of expert bytes in the GPU expert cache",
-    "baseline": "demand: the same build with no hints; llama.cpp's GPU expert cache (--moe-cache-mib) loads each miss on demand",
-    "transport": "demand-first pump: lead 36 layers, at most 3 experts queued or in flight, hints released in 6 chunks",
-    "windows": "16 fresh held-out windows, prompt 512 + 128 teacher-forced tokens each",
-    "batch": 1,
-    "seeds": "one seed per shadow",
-    "pairs": 3
-  },
-  "hosts": {
-    "A": {
-      "experiment": "E2",
-      "cpu": "AMD EPYC 7452, 10 threads of CPU quota",
-      "ram_gb_reported": 503,
-      "demand_ms": 21.583,
-      "oracle_pump_pct": -20.1,
-      "oracle_pump_ms": 17.261,
-      "oracle_pump_tokps_pct": 25.2
-    },
-    "B": {
-      "experiment": "E3",
-      "cpu": "AMD EPYC 7282, 13 threads of CPU quota",
-      "ram_gb_reported": 440,
-      "demand_ms": 24.013,
-      "oracle_pump_pct": -17.98,
-      "oracle_pump_ms": 19.68,
-      "oracle_pump_tokps_pct": 21.92
-    }
-  },
-  "oracle_recall_hs20": 91.43,
-  "oracle_note": "The oracle replays the engine's own routes, recorded by the first demand run. On HS20-gate the engine's routes agree with the HF reference at 91.43% (exact top-4 set 72.99%).",
-  "models": [
-    {
-      "id": "token-only-360",
-      "name": "Token-only shadow (width 360)",
-      "params": "1.29B",
-      "reads": "the token stream only",
-      "recall_hs20": 61.68,
-      "host": "A",
-      "ms": 19.968,
-      "pct": -7.48,
-      "per_pair": [
-        -7.63,
-        -7.4,
-        -7.41
-      ],
-      "gguf": "token-only-360.f16.gguf",
-      "gguf_bytes": 2581721568,
-      "gguf_sha256": "71a9d3c7ad3f75574e42c355824334ab3e9a3fd7b8922a86a8e59d6975bbb3e3",
-      "extra": "calibration sidecar token-only-360.calib.gguf (100,896 B), gate 0.5",
-      "tokps_pct": 8.08,
-      "tokps_per_pair": [
-        8.26,
-        7.99,
-        8.01
-      ]
-    },
-    {
-      "id": "kv-borrow-360",
-      "name": "KV-borrow shadow (width 360)",
-      "params": "1,304.2M (1.117% of the target)",
-      "reads": "the token stream plus the target's own KV cache for earlier tokens",
-      "recall_hs20": 68.78,
-      "host": "A",
-      "ms": 19.705,
-      "pct": -8.7,
-      "per_pair": [
-        -8.86,
-        -8.59,
-        -8.65
-      ],
-      "gguf": "kv-borrow-360.f16.gguf",
-      "gguf_bytes": 2608507808,
-      "gguf_sha256": "c64c751daf31713d95b68f7d3ac752243044207e883b681889381d67f87b0b7a",
-      "tokps_pct": 9.53,
-      "tokps_per_pair": [
-        9.72,
-        9.4,
-        9.47
-      ]
-    },
-    {
-      "id": "kv-borrow-512",
-      "name": "KV-borrow shadow (width 512)",
-      "params": "2,583.3M (2.212% of the target)",
-      "reads": "the token stream plus the target's own KV cache for earlier tokens",
-      "recall_hs20": 70.99,
-      "host": "B",
-      "ms": 22.006,
-      "pct": -8.36,
-      "per_pair": [
-        -8.24,
-        -8.62,
-        -8.21
-      ],
-      "gguf": "kv-borrow-512.f16.gguf",
-      "gguf_bytes": 5166689824,
-      "gguf_sha256": "1426f676485faae10b40638a70ffc68f5af33c55bd3d4055b2796f30835467ea",
-      "tokps_pct": 9.12,
-      "tokps_per_pair": [
-        8.98,
-        9.43,
-        8.94
-      ]
-    }
-  ],
-  "host_B_kv_borrow_360": {
-    "_note": "the same KV-borrow 360 shadow, re-measured on host B, paired with the 512",
-    "ms": 22.139,
-    "pct": -7.8,
-    "per_pair": [
-      -7.69,
-      -8.03,
-      -7.69
-    ],
-    "tokps_pct": 8.46,
-    "tokps_per_pair": [
-      8.33,
-      8.73,
-      8.33
-    ]
-  },
-  "_tokps_source": "computed from the runs' JSON files (mean_ms), paired by repeat; the oracle (one run) against demand repeat 1, as the readouts' oracle percentages are",
-  "fresh_clone_check": {
-    "_note": "host C, a rented RTX 4090, README followed verbatim (2026-12-07); KV-borrow 360, 20% resident, 3 pairs each, logits identical",
-    "hs20_tokps_pct": 7.0,
-    "book_tokps_pct": 8.3,
-    "run_sh": "shadow enabled; text byte-identical with SHADOW=off at TEMP=0",
-    "cpu": "AMD EPYC 7702, 54 threads of CPU quota, 504 GiB RAM",
-    "hs20_ms": [
-      22.472,
-      24.048
-    ],
-    "hs20_per_pair": [
-      7.06,
-      4.72,
-      9.23
-    ],
-    "book_ms": [
-      20.125,
-      21.794
-    ],
-    "book_per_pair": [
-      9.92,
-      6.59,
-      8.39
-    ],
-    "book_note": "measured before the attribution header was removed from the book text"
+  "B": {
+   "experiment": "E3",
+   "cpu": "AMD EPYC 7282, 13 threads of CPU quota",
+   "ram_gb_reported": 440,
+   "demand_ms": 24.013,
+   "oracle_pump_pct": -17.98,
+   "oracle_pump_ms": 19.68,
+   "oracle_pump_tokps_pct": 21.92
   }
+ },
+ "oracle_recall_hs20": 91.43,
+ "oracle_note": "The oracle replays the engine's own routes, recorded by the first demand run. On HS20-gate the engine's routes agree with the HF reference at 91.43% (exact top-4 set 72.99%).",
+ "models": [
+  {
+   "id": "token-only-360",
+   "name": "Token-only shadow (width 360)",
+   "params": "1.29B",
+   "reads": "the token stream only",
+   "recall_hs20": 61.68,
+   "host": "A",
+   "ms": 19.968,
+   "pct": -7.48,
+   "per_pair": [
+    -7.63,
+    -7.4,
+    -7.41
+   ],
+   "gguf": "token-only-360.f16.gguf",
+   "gguf_bytes": 2581721568,
+   "gguf_sha256": "71a9d3c7ad3f75574e42c355824334ab3e9a3fd7b8922a86a8e59d6975bbb3e3",
+   "extra": "calibration sidecar token-only-360.calib.gguf (100,896 B), gate 0.5",
+   "tokps_pct": 8.08,
+   "tokps_per_pair": [
+    8.26,
+    7.99,
+    8.01
+   ]
+  },
+  {
+   "id": "kv-borrow-360",
+   "name": "KV-borrow shadow (width 360)",
+   "params": "1,304.2M (1.117% of the target)",
+   "reads": "the token stream plus the target's own KV cache for earlier tokens",
+   "recall_hs20": 68.78,
+   "host": "A",
+   "ms": 19.705,
+   "pct": -8.7,
+   "per_pair": [
+    -8.86,
+    -8.59,
+    -8.65
+   ],
+   "gguf": "kv-borrow-360.f16.gguf",
+   "gguf_bytes": 2608507808,
+   "gguf_sha256": "c64c751daf31713d95b68f7d3ac752243044207e883b681889381d67f87b0b7a",
+   "tokps_pct": 9.53,
+   "tokps_per_pair": [
+    9.72,
+    9.4,
+    9.47
+   ]
+  },
+  {
+   "id": "kv-borrow-512",
+   "name": "KV-borrow shadow (width 512)",
+   "params": "2,583.3M (2.212% of the target)",
+   "reads": "the token stream plus the target's own KV cache for earlier tokens",
+   "recall_hs20": 70.99,
+   "host": "B",
+   "ms": 22.006,
+   "pct": -8.36,
+   "per_pair": [
+    -8.24,
+    -8.62,
+    -8.21
+   ],
+   "gguf": "kv-borrow-512.f16.gguf",
+   "gguf_bytes": 5166689824,
+   "gguf_sha256": "1426f676485faae10b40638a70ffc68f5af33c55bd3d4055b2796f30835467ea",
+   "tokps_pct": 9.12,
+   "tokps_per_pair": [
+    8.98,
+    9.43,
+    8.94
+   ]
+  }
+ ],
+ "host_B_kv_borrow_360": {
+  "_note": "the same KV-borrow 360 shadow, re-measured on host B, paired with the 512",
+  "ms": 22.139,
+  "pct": -7.8,
+  "per_pair": [
+   -7.69,
+   -8.03,
+   -7.69
+  ],
+  "tokps_pct": 8.46,
+  "tokps_per_pair": [
+   8.33,
+   8.73,
+   8.33
+  ]
+ },
+ "_tokps_source": "computed from the runs' JSON files (mean_ms), paired by repeat; the oracle (one run) against demand repeat 1, as the readouts' oracle percentages are",
+ "fresh_clone_check": {
+  "_note": "host C, a rented RTX 4090, README followed verbatim (2026-12-07); KV-borrow 360, 20% resident, 3 pairs each, logits identical",
+  "hs20_tokps_pct": 7.0,
+  "book_tokps_pct": 8.3,
+  "run_sh": "shadow enabled; text byte-identical with SHADOW=off at TEMP=0",
+  "cpu": "AMD EPYC 7702, 54 threads of CPU quota, 504 GiB RAM",
+  "hs20_ms": [
+   22.472,
+   24.048
+  ],
+  "hs20_per_pair": [
+   7.06,
+   4.72,
+   9.23
+  ],
+  "book_ms": [
+   20.125,
+   21.794
+  ],
+  "book_per_pair": [
+   9.92,
+   6.59,
+   8.39
+  ],
+  "book_note": "measured before the attribution header was removed from the book text"
+ },
+ "drop2_cpu_runner": {
+  "_about": "Drop 2 (2026-12-08): T-128 and the token-only 128 on the fused CPU runner (patches 0035-0039), at equal VRAM against demand loading (the runner keeps 2 MiB on the GPU, so both arms have the same expert cache). Decode tokens/s change = demand ms/token / shadow ms/token - 1, per pair, mean of 3 interleaved pairs; logits identical to demand in every run. Teacher-forced decode, prompt 512 + 128 new tokens, 16 windows, batch 1, the pump (lead 36, cap 3). 'results' are before patch 0039 (the runner read the prompt before the first token; decode only). 'with_0039' is the shipped build: the prompt read in the background, decode and end to end.",
+  "hosts": {
+   "host1": "RTX 4090 PCIe gen 4 x16, 2 x AMD EPYC 7763, 31.1 CPUs of quota, 1,007 GB RAM",
+   "host2": "RTX 4090 PCIe gen 4 x16, AMD EPYC 7443, 13.6 CPUs of quota, 251 GB RAM",
+   "host3": "RTX 4090, AMD EPYC 7352, 251 GB RAM (fresh-clone check 2, before 0039)",
+   "host4": "card listed as RTX 4090, reports 49,140 MiB (cache sizes are the 24 GB card's; whole card capped at 24,564 MiB), AMD EPYC 7763, 35.0 CPUs of quota, 1,007 GB RAM",
+   "host5": "RTX 4090 PCIe gen 4 x16, AMD EPYC 7452, 13.6 CPUs of quota, 756 GiB RAM (step-by-step README check, 2026-12-09; target -t 13)",
+   "host6": "RTX 4090 PCIe gen 4 x16, AMD EPYC 7543, 12.75 CPUs of quota, 695 GiB RAM (step-by-step README check, 2026-12-09; target -t 12)"
+  },
+  "runner_env": "LLAMA_SHADOW_CPU=1 LLAMA_SHADOW_CHUNKS=36 LLAMA_SHADOW_THREADS=4 LLAMA_SHADOW_PREPUMP=1 LLAMA_SHADOW_GATE=0.10 (token-only 128: 3 threads, gate 0.12)",
+  "results": [
+   {
+    "shadow": "T-128",
+    "where": "cpu",
+    "host": "host1",
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "tokps_pct": 9.84,
+    "pairs": [
+     9.17,
+     9.89,
+     10.45
+    ],
+    "shadow_ms": 19.779,
+    "demand_ms": 21.725
+   },
+   {
+    "shadow": "T-128",
+    "where": "cpu",
+    "host": "host2",
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "tokps_pct": 10.38,
+    "pairs": [
+     10.41,
+     10.44,
+     10.27
+    ],
+    "shadow_ms": 19.186,
+    "demand_ms": 21.176
+   },
+   {
+    "shadow": "T-128",
+    "where": "cpu",
+    "host": "host2",
+    "windows": "book",
+    "resident_pct": 20.0,
+    "tokps_pct": 8.66,
+    "pairs": [
+     8.72,
+     8.6,
+     8.66
+    ],
+    "shadow_ms": 17.301,
+    "demand_ms": 18.799
+   },
+   {
+    "shadow": "T-128",
+    "where": "cpu",
+    "host": "host2",
+    "windows": "hs20",
+    "resident_pct": 35.9,
+    "tokps_pct": 6.76,
+    "pairs": [
+     7.55,
+     7.62,
+     5.11
+    ],
+    "shadow_ms": 11.559,
+    "demand_ms": 12.34
+   },
+   {
+    "shadow": "T-128 Q4_0, gate 0.10",
+    "where": "gpu",
+    "host": "host2",
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "demand_resident_pct": 20.4,
+    "tokps_pct": 7.58,
+    "pairs": [
+     7.65,
+     7.54,
+     7.57
+    ],
+    "shadow_ms": 19.338,
+    "demand_ms": 20.805
+   },
+   {
+    "shadow": "T-128 Q4_0, gate 0.10",
+    "where": "gpu",
+    "host": "host2",
+    "windows": "hs20",
+    "resident_pct": 35.5,
+    "demand_resident_pct": 35.9,
+    "tokps_pct": 3.79,
+    "pairs": [
+     4.49,
+     3.12,
+     3.77
+    ],
+    "shadow_ms": 11.907,
+    "demand_ms": 12.358
+   },
+   {
+    "shadow": "token-only 128",
+    "where": "cpu",
+    "host": "host1",
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "tokps_pct": 8.25,
+    "pairs": [
+     8.96,
+     8.97,
+     6.84
+    ],
+    "shadow_ms": 20.415,
+    "demand_ms": 22.1
+   },
+   {
+    "shadow": "token-only 128",
+    "where": "cpu",
+    "host": "host2",
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "tokps_pct": 8.19,
+    "pairs": [
+     8.19,
+     8.21,
+     8.17
+    ],
+    "shadow_ms": 19.563,
+    "demand_ms": 21.166
+   },
+   {
+    "shadow": "token-only 128",
+    "where": "cpu",
+    "host": "host2",
+    "windows": "book",
+    "resident_pct": 20.0,
+    "tokps_pct": 6.4,
+    "pairs": [
+     6.38,
+     6.44,
+     6.38
+    ],
+    "shadow_ms": 17.663,
+    "demand_ms": 18.794
+   },
+   {
+    "shadow": "T-360",
+    "where": "cpu",
+    "host": "host1",
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "demand_resident_pct": 20.7,
+    "tokps_pct": 5.76,
+    "pairs": [
+     6.56,
+     3.89,
+     6.82
+    ],
+    "shadow_ms": 20.336,
+    "demand_ms": 21.5
+   },
+   {
+    "shadow": "T-128",
+    "where": "cpu",
+    "host": "host3",
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "tokps_pct": 9.39,
+    "pairs": [
+     9.32,
+     9.19,
+     9.65
+    ],
+    "shadow_ms": 19.825,
+    "demand_ms": 21.685,
+    "note": "fresh-clone check 2, ./bench.sh"
+   },
+   {
+    "shadow": "T-128",
+    "where": "cpu",
+    "host": "host3",
+    "windows": "book",
+    "resident_pct": 20.0,
+    "tokps_pct": 7.91,
+    "pairs": [
+     8.38,
+     7.87,
+     7.48
+    ],
+    "shadow_ms": 17.993,
+    "demand_ms": 19.417,
+    "note": "fresh-clone check 2, ./bench.sh"
+   }
+  ],
+  "recall_at4_hs20_gate": {
+   "T-128": 67.36,
+   "T-128 Q4_0 on the GPU": 66.54,
+   "token-only 128 (GPU)": 59.06,
+   "token-only 128 (CPU runner)": 59.09,
+   "T-360": 68.78
+  },
+  "params": {
+   "T-128": "185.76M (the engine's count at load)",
+   "token-only 128": "181.0M"
+  },
+  "costs": {
+   "shadow_vram_mib": 2,
+   "host_memory_mib": 326,
+   "hints_discarded_pct_host2_4threads_one_pair_before_0039": -0.59,
+   "two_threads_pct_host2_one_pair_before_0039": 10.32,
+   "first_token_extra_ms_per_512_prompt_before_0039": {
+    "host2_4threads": 223,
+    "host1_4threads": 341,
+    "host2_2threads": 381
+   }
+  },
+  "drop1_equal_vram": {
+   "_about": "Drop 1's F16 KV-borrow 360 on the GPU against demand given its VRAM as more cache",
+   "f16_hs20_3pairs": -9.11,
+   "f16_book_3pairs": -9.93,
+   "f16_hs20_host1_one_pair": -7.74,
+   "q8_0": -3.19,
+   "q4_0": 1.19
+  },
+  "files": {
+   "kv-borrow-128.f16.gguf": [
+    371635744,
+    "037039db3e4ad008434f1c21390cd62b9bf2f05fc36d70206d323d95ddc439e5"
+   ],
+   "kv-borrow-128.q4_0.gguf": [
+    147797600,
+    "4eea5018cff413d31218e7c9f0dc82e9a5048d9f2bb28b33578b2cefa134544a"
+   ],
+   "token-only-128.f16.gguf": [
+    362054624,
+    "122c0df46002f35271b9e416c8c7b355d4461e3835e624f2d3bd58318b810bd4"
+   ]
+  },
+  "with_0039": {
+   "_about": "Patch 0039 (LLAMA_SHADOW_PREFILL_ASYNC, on by default), CPU runner 3 readout. End to end = demand's window time / the shadow's - 1, per pair, where a window is its prompt plus all 128 decode steps; mean of 3 interleaved pairs. Logits identical to demand in all 35 runs.",
+   "results": [
+    {
+     "shadow": "T-128",
+     "where": "cpu",
+     "host": "host4",
+     "windows": "hs20",
+     "resident_pct": 20.0,
+     "tokps_pct": 9.27,
+     "pairs": [
+      9.28,
+      9.11,
+      9.41
+     ],
+     "end_to_end_pct": 5.92,
+     "end_to_end_pairs": [
+      5.94,
+      5.94,
+      5.88
+     ],
+     "shadow_ms": 19.61,
+     "demand_ms": 21.427,
+     "shadow_window_ms": 3871.3,
+     "demand_window_ms": 4100.6
+    },
+    {
+     "shadow": "T-128",
+     "where": "cpu",
+     "host": "host4",
+     "windows": "book",
+     "resident_pct": 20.0,
+     "tokps_pct": 7.64,
+     "pairs": [
+      7.66,
+      7.6,
+      7.65
+     ],
+     "end_to_end_pct": 4.76,
+     "end_to_end_pairs": [
+      4.73,
+      4.8,
+      4.75
+     ],
+     "shadow_ms": 17.691,
+     "demand_ms": 19.041,
+     "shadow_window_ms": 3539.3,
+     "demand_window_ms": 3707.7
+    },
+    {
+     "shadow": "T-128",
+     "where": "cpu",
+     "host": "host4",
+     "windows": "hs20",
+     "resident_pct": 35.9,
+     "tokps_pct": 5.67,
+     "pairs": [
+      5.98,
+      5.63,
+      5.41
+     ],
+     "end_to_end_pct": 3.16,
+     "end_to_end_pairs": [
+      3.36,
+      3.15,
+      2.97
+     ],
+     "shadow_ms": 11.833,
+     "demand_ms": 12.504,
+     "shadow_window_ms": 2577.4,
+     "demand_window_ms": 2658.9
+    },
+    {
+     "shadow": "T-128",
+     "where": "cpu",
+     "host": "host4",
+     "windows": "hs20",
+     "resident_pct": 20.0,
+     "tokps_pct": 8.4,
+     "pairs": [
+      8.4
+     ],
+     "end_to_end_pct": 5.3,
+     "end_to_end_pairs": [
+      5.3
+     ],
+     "shadow_ms": 19.805,
+     "demand_ms": 21.47,
+     "shadow_window_ms": 3899.7,
+     "demand_window_ms": 4106.3,
+     "shadow_threads": 2
+    },
+    {
+     "shadow": "T-128 F16",
+     "where": "gpu",
+     "host": "host4",
+     "windows": "hs20",
+     "resident_pct": 20.0,
+     "demand_resident_pct": 20.7,
+     "tokps_pct": 5.56,
+     "pairs": [
+      5.56
+     ],
+     "end_to_end_pct": 2.28,
+     "end_to_end_pairs": [
+      2.28
+     ],
+     "shadow_ms": 19.715,
+     "demand_ms": 20.811,
+     "gate": "none",
+     "shadow_window_ms": 3921.9,
+     "demand_window_ms": 4011.2
+    },
+    {
+     "shadow": "token-only 128 F16",
+     "where": "gpu",
+     "host": "host4",
+     "windows": "hs20",
+     "resident_pct": 20.0,
+     "demand_resident_pct": 20.7,
+     "tokps_pct": 3.48,
+     "pairs": [
+      3.48
+     ],
+     "end_to_end_pct": 1.94,
+     "end_to_end_pairs": [
+      1.94
+     ],
+     "shadow_ms": 20.104,
+     "demand_ms": 20.803,
+     "gate": "none",
+     "shadow_window_ms": 3931.9,
+     "demand_window_ms": 4008.1
+    }
+   ],
+   "old_wait_same_host": {
+    "windows": "hs20",
+    "resident_pct": 20.0,
+    "tokps_pct": 10.1,
+    "pairs": [
+     10.07,
+     10.15,
+     10.1
+    ],
+    "end_to_end_pct": -0.34,
+    "end_to_end_pairs": [
+     -0.06,
+     -0.32,
+     -0.65
+    ],
+    "prompt_extra_ms": 270
+   },
+   "prompt_extra_ms_block_means": {
+    "hs20_20": 1.9,
+    "book_20": 2.2,
+    "hs20_whole_card": 2.6
+   },
+   "catch_up_tokens_per_window": {
+    "hs20_20": "9-10",
+    "book_20": 12,
+    "hs20_whole_card": "17-18",
+    "hs20_20_2threads": 18
+   },
+   "background_prompt_pass_ms_4threads": "250-290",
+   "ahead_for_good_after_tokens": {
+    "_about": "cumulative time (prompt + the first k steps), arm minus demand, mean over the 16 windows and the pairs; until then at most ~4 ms behind",
+    "hs20_20": 2,
+    "book_20": 13,
+    "hs20_whole_card": 19,
+    "hs20_20_2threads": 20
+   }
+  },
+  "with_0039_more_hosts": {
+   "_about": "The shipped build on two more hosts, measured by the kit's own ./bench.sh following the README (kit a25e194, engine built from patches/), 4 shadow threads, 20% resident, 3 interleaved pairs, logits identical, peak VRAM 14,682 MiB shadow vs 14,680-14,711 demand. Host 5's hs20 demand runs slowed about 14% during the run (other load likely). Host 6 ran only the book windows.",
+   "results": [
+    {
+     "shadow": "T-128",
+     "where": "cpu",
+     "host": "host5",
+     "windows": "book",
+     "resident_pct": 20.0,
+     "tokps_pct": 4.27,
+     "pairs": [
+      3.25,
+      4.22,
+      5.34
+     ],
+     "end_to_end_pct": 2.58,
+     "end_to_end_pairs": [
+      2.17,
+      3.7,
+      1.88
+     ],
+     "shadow_ms": 21.66,
+     "demand_ms": 22.584
+    },
+    {
+     "shadow": "T-128",
+     "where": "cpu",
+     "host": "host5",
+     "windows": "hs20",
+     "resident_pct": 20.0,
+     "tokps_pct": 3.52,
+     "pairs": [
+      9.4,
+      2.56,
+      -1.39
+     ],
+     "end_to_end_pct": 0.56,
+     "end_to_end_pairs": [
+      6.02,
+      -0.56,
+      -3.77
+     ],
+     "shadow_ms": 24.822,
+     "demand_ms": 25.651
+    },
+    {
+     "shadow": "T-128",
+     "where": "cpu",
+     "host": "host6",
+     "windows": "book",
+     "resident_pct": 20.0,
+     "tokps_pct": 22.76,
+     "pairs": [
+      18.61,
+      24.61,
+      25.05
+     ],
+     "end_to_end_pct": 15.41,
+     "end_to_end_pairs": [
+      10.73,
+      16.86,
+      18.66
+     ],
+     "shadow_ms": 19.947,
+     "demand_ms": 24.472
+    }
+   ]
+  }
+ }
 }

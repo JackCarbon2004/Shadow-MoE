@@ -1,0 +1,43 @@
+From 33827ca02bc76df092256cc59ae7e96710a84f21 Mon Sep 17 00:00:00 2001
+From: JackCarbon2004 <156649543+JackCarbon2004@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:41:04 -0800
+Subject: [PATCH] llama: LLAMA_SHADOW_CPU_EXPERTS=1 keeps the shadow's expert
+ weights in host memory (0034)
+
+A measurement hook for plans/kvb_engine/SHADOW_VRAM.md: the shadow's ffn_up_exps / ffn_down_exps (and biases), 92% of a
+gptoss_shadow GGUF, are loaded into the CPU buffer type through tensor_buft_overrides (llama.cpp's --cpu-moe mechanism);
+the shadow's scheduler then runs their MUL_MAT_ID on its CPU backend, with h and the selected ids crossing per layer.
+Off by default; nothing else changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/llama-shadow.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/llama-shadow.cpp b/src/llama-shadow.cpp
+index 22fb96f..4062813 100644
+--- a/src/llama-shadow.cpp
++++ b/src/llama-shadow.cpp
+@@ -131,6 +131,19 @@ struct llama_shadow::impl {
+         mparams.main_gpu     = params.main_gpu;
+         mparams.load_mode    = LLAMA_LOAD_MODE_NONE;
+ 
++        // LLAMA_SHADOW_CPU_EXPERTS=1 (measurement hook, plans/kvb_engine/SHADOW_VRAM.md): the shadow's own expert weights
++        // (ffn_up_exps / ffn_down_exps and their biases, ~94% of a gptoss_shadow) stay in host memory and their ops run
++        // on the CPU backend, as llama.cpp's --cpu-moe does for a target; everything else as n_gpu_layers says
++        llama_model_tensor_buft_override cpu_exps[2] = { { nullptr, nullptr }, { nullptr, nullptr } };
++        if (const char * v = getenv("LLAMA_SHADOW_CPU_EXPERTS"); v && *v && *v != '0') {
++            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++            if (cpu_dev != nullptr) {
++                cpu_exps[0] = { "\\.ffn_(up|down)_exps", ggml_backend_dev_buffer_type(cpu_dev) };
++                mparams.tensor_buft_overrides = cpu_exps;
++                LLAMA_LOG_INFO("llama_shadow: expert weights in host memory, computed on the CPU (LLAMA_SHADOW_CPU_EXPERTS)\n");
++            }
++        }
++
+         model_raw = llama_model_load_from_file(gguf_path.c_str(), mparams);
+         if (model_raw == nullptr) {
+             throw std::runtime_error("llama_shadow: failed to load model from " + gguf_path);
+-- 
+2.43.0.windows.1
+

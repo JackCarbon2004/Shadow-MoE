@@ -21,14 +21,14 @@ for r in $(seq 1 "$PAIRS"); do
     run_arm "$OUT" "demand_r$r" demand X=1
   fi
   # shellcheck disable=SC2086
-  run_arm "$OUT" "kvb360_r$r" kvb LLAMA_SHADOW_GGUF="$KVB360" $PUMP_ENV
+  run_arm "$OUT" "kvb360_r$r" kvb LLAMA_SHADOW_GGUF="$KVB360" $GPU_PUMP_ENV
   # shellcheck disable=SC2086
   run_arm "$OUT" "tok360_r$r" live LLAMA_SHADOW_GGUF="$TOK360" LLAMA_SHADOW_CALIB="$TOK360_CALIB" LLAMA_SHADOW_GATE=0.5 \
-      $PUMP_ENV
+      $GPU_PUMP_ENV
   if [ "$r" = 1 ]; then
     # the perfect predictor: replay this box's own routes through the same pump, no hint ahead of its token
     # shellcheck disable=SC2086
-    run_arm "$OUT" oracle_r1 replay LLAMA_MOE_CACHE_PREFETCH="$TRACE" LLAMA_MOE_CACHE_REPLAY_TOKEN_LEAD=1 $PUMP_ENV
+    run_arm "$OUT" oracle_r1 replay LLAMA_MOE_CACHE_PREFETCH="$TRACE" LLAMA_MOE_CACHE_REPLAY_TOKEN_LEAD=1 $GPU_PUMP_ENV
   fi
 done
 
